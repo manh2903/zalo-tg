@@ -1,17 +1,102 @@
 import { ThreadType } from 'zca-js';
 import path from 'path';
 import { createReadStream } from 'fs';
+import { readFile, stat } from 'fs/promises';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+const execFileAsync = promisify(execFile);
 
 import type { ZaloAPI } from '../zalo/types.js';
 import { store, msgStore, userCache, friendsCache, groupsCache, sentMsgStore, pollStore, mediaGroupStore, reactionEchoStore, aliasCache } from '../store.js';
 import { tgBot } from './bot.js';
 import { config } from '../config.js';
-import { downloadToTemp, cleanTemp, convertToM4a, extractVideoThumbnail } from '../utils/media.js';
+import { downloadToTemp, cleanTemp, convertToM4a, extractVideoThumbnail, convertWebmToGif } from '../utils/media.js';
 import { triggerQRLogin } from '../zalo/client.js';
 import { escapeHtml } from '../utils/format.js';
 
 // Bridge start time (module load = process start)
 const _bridgeStartTime = Date.now();
+
+/** Lấy trạng thái chi tiết của local Bot API server */
+async function getLocalApiStatus(serverUrl: string): Promise<string> {
+  const lines: string[] = [];
+
+  // 1. Ping HTTP
+  let httpOk = false;
+  let httpMs = -1;
+  try {
+    const t0 = Date.now();
+    const res = await (await import('axios')).default.get(`${serverUrl}/`, {
+      timeout: 4_000,
+      validateStatus: () => true,
+    });
+    httpMs = Date.now() - t0;
+    httpOk = res.status < 500;
+  } catch { /* ECONNREFUSED or timeout */ }
+
+  if (httpOk) {
+    lines.push(`🟢 HTTP: <b>online</b> (${httpMs} ms)`);
+  } else {
+    lines.push(`🔴 HTTP: <b>offline / ECONNREFUSED</b>`);
+  }
+
+  // 2. Process info via pgrep
+  try {
+    const { stdout } = await execFileAsync('pgrep', ['-a', 'telegram-bot-api']);
+    const pid = stdout.trim().split(/\s+/)[0];
+    if (pid) {
+      lines.push(`⚙️ PID: <code>${pid}</code>`);
+      // Memory (macOS: ps -o rss=)
+      try {
+        const { stdout: mem } = await execFileAsync('ps', ['-p', pid, '-o', 'rss=']);
+        const kb = parseInt(mem.trim(), 10);
+        if (!isNaN(kb)) lines.push(`💾 RAM: <code>${(kb / 1024).toFixed(1)} MB</code>`);
+      } catch { /* ignore */ }
+    } else {
+      lines.push(`⚙️ Process: <b>không tìm thấy</b>`);
+    }
+  } catch {
+    lines.push(`⚙️ Process: <b>không tìm thấy</b>`);
+  }
+
+  // 3. Log file — tail 3 dòng cuối
+  const logPath = path.join(
+    process.env.DATA_DIR
+      ? (path.isAbsolute(process.env.DATA_DIR) ? process.env.DATA_DIR : path.resolve(process.cwd(), process.env.DATA_DIR))
+      : path.resolve(process.cwd(), 'data'),
+    'bot-api', 'bot-api.log',
+  );
+  try {
+    const logStat = await stat(logPath);
+    const sizeMb = (logStat.size / 1024 / 1024).toFixed(2);
+    // Đọc 4 KB cuối để lấy tail
+    const buf = Buffer.alloc(Math.min(4096, logStat.size));
+    const fh  = await import('fs/promises').then(m => m.open(logPath, 'r'));
+    await fh.read(buf, 0, buf.length, Math.max(0, logStat.size - buf.length));
+    await fh.close();
+    const tail = buf.toString('utf8').trim().split('\n').slice(-3).join('\n');
+    const lastLine = tail.split('\n').pop() ?? '';
+    const hasError = /error|crash|fatal|signal 6|no space/i.test(lastLine);
+    lines.push(`📄 Log: <code>${sizeMb} MB</code> — dòng cuối:`);
+    lines.push(`<pre>${escapeHtml(lastLine.slice(0, 200))}</pre>`);
+    if (hasError) lines.push(`⚠️ Phát hiện lỗi trong log!`);
+  } catch {
+    lines.push(`📄 Log: <i>không đọc được</i>`);
+  }
+
+  // 4. Disk space gốc
+  try {
+    const { stdout } = await execFileAsync('df', ['-h', '/']);
+    const row = stdout.trim().split('\n')[1] ?? '';
+    const cols = row.trim().split(/\s+/);
+    // macOS df: Filesystem Size Used Avail Capacity ...
+    if (cols.length >= 5) {
+      lines.push(`💿 Disk /: ${cols[1]} total, ${cols[2]} used, ${cols[3]} avail (<b>${cols[4]}</b>)`);
+    }
+  } catch { /* ignore */ }
+
+  return lines.join('\n');
+}
 
 
 // ── Mention resolution helper ──────────────────────────────────────────────
@@ -627,11 +712,22 @@ export function setupTelegramHandler(
     }
 
     try {
-      // Lời mời nhóm đang chờ
-      const [sentReqs, groupInvites] = await Promise.all([
+      const [sentReqs, recvRecommends, groupInvites] = await Promise.all([
         currentApi.getSentFriendRequest() as Promise<Record<string, {
           zaloName: string; displayName: string; fReqInfo: { message: string; time: number };
         }>>,
+        currentApi.getFriendRecommendations() as Promise<{
+          recommItems?: Array<{
+            recommItemType: number;
+            dataInfo: {
+              userId: string;
+              zaloName: string;
+              displayName: string;
+              recommType: number;  // 2 = ReceivedFriendRequest
+              recommInfo?: { message?: string | null };
+            };
+          }>;
+        }>,
         currentApi.getGroupInviteBoxList({ invPerPage: 20 }) as Promise<{
           invitations: Array<{
             groupInfo: { groupId: string; name: string; totalMember: number };
@@ -643,45 +739,64 @@ export function setupTelegramHandler(
       ]);
 
       const parts: string[] = [];
+      const inlineKeyboards: Array<[{ text: string; callback_data: string }]> = [];
+
+      // Lời mời kết bạn nhận được (recommType === 2)
+      const receivedReqs = (recvRecommends?.recommItems ?? [])
+        .filter(item => item.dataInfo?.recommType === 2)
+        .map(item => item.dataInfo);
+      if (receivedReqs.length > 0) {
+        parts.push(`📥 <b>Lời mời kết bạn nhận được (${receivedReqs.length})</b>`);
+        for (const u of receivedReqs.slice(0, 20)) {
+          const name = escapeHtml(u.displayName || u.zaloName || u.userId);
+          const msg  = u.recommInfo?.message ? ` — "${escapeHtml(u.recommInfo.message)}"` : '';
+          parts.push(`• ${name}${msg}`);
+          inlineKeyboards.push([{
+            text: `✅ Chấp nhận ${u.displayName || u.zaloName}`,
+            callback_data: `afr:${u.userId}`,
+          }]);
+        }
+        if (receivedReqs.length > 20) parts.push(`  <i>... và ${receivedReqs.length - 20} người khác</i>`);
+      }
 
       // Lời mời kết bạn đã gửi
       const sentList = Object.values(sentReqs ?? {});
       if (sentList.length > 0) {
-        parts.push(`📤 <b>Lời mời kết bạn đã gửi (${sentList.length})</b>`);
-        for (const u of sentList.slice(0, 15)) {
-          const name = u.displayName || u.zaloName;
-          const msg  = u.fReqInfo?.message ? ` — "${u.fReqInfo.message}"` : '';
+        parts.push(`\n📤 <b>Lời mời kết bạn đã gửi (${sentList.length})</b>`);
+        for (const u of sentList.slice(0, 10)) {
+          const name = escapeHtml(u.displayName || u.zaloName);
+          const msg  = u.fReqInfo?.message ? ` — "${escapeHtml(u.fReqInfo.message)}"` : '';
           parts.push(`• ${name}${msg}`);
         }
+        if (sentList.length > 10) parts.push(`  <i>... và ${sentList.length - 10} người khác</i>`);
       }
 
       // Lời mời tham gia nhóm
       const invites = groupInvites?.invitations ?? [];
       if (invites.length > 0) {
         parts.push(`\n📬 <b>Lời mời tham gia nhóm (${invites.length})</b>`);
-        const groupButtons: Array<[{ text: string; callback_data: string }]> = [];
-        for (const inv of invites.slice(0, 15)) {
+        for (const inv of invites.slice(0, 10)) {
           const g   = inv.groupInfo;
           const exp = new Date(Number(inv.expiredTs) * 1000).toLocaleDateString('vi-VN');
-          parts.push(`• 👥 <b>${g.name}</b> (${g.totalMember} TV)\n  Mời bởi: ${inv.inviterInfo.dName} · HH: ${exp}`);
-          groupButtons.push([{
+          parts.push(`• 👥 <b>${escapeHtml(g.name)}</b> (${g.totalMember} TV)\n  Mời bởi: ${escapeHtml(inv.inviterInfo.dName)} · HH: ${exp}`);
+          inlineKeyboards.push([{
             text: `✅ Tham gia ${g.name}`,
             callback_data: `jgi:${g.groupId}`,
           }]);
         }
-
-        if (parts.length === 0) parts.push('✅ Không có lời mời nào đang chờ.');
-
-        await ctx.telegram.sendMessage(
-          config.telegram.groupId,
-          parts.join('\n'),
-          { ...replyOpts, parse_mode: 'HTML', reply_markup: { inline_keyboard: groupButtons } },
-        );
-        return;
       }
 
       if (parts.length === 0) parts.push('✅ Không có lời mời nào đang chờ.');
-      await ctx.telegram.sendMessage(config.telegram.groupId, parts.join('\n'), { ...replyOpts, parse_mode: 'HTML' });
+
+      await ctx.telegram.sendMessage(
+        config.telegram.groupId,
+        parts.join('\n'),
+        {
+          ...replyOpts,
+          parse_mode: 'HTML',
+          ...(inlineKeyboards.length > 0 ? { reply_markup: { inline_keyboard: inlineKeyboards } } : {}),
+        },
+      );
     } catch (err) {
       console.error('[/friendrequests]', err);
       await ctx.telegram.sendMessage(config.telegram.groupId, '❌ Lỗi lấy danh sách lời mời.', replyOpts);
@@ -713,13 +828,16 @@ export function setupTelegramHandler(
     }
 
     try {
-      // Thử lấy info link trước
-      const linkInfo = await currentApi.getGroupLinkInfo(link) as {
-        groupInfo?: { name?: string; totalMember?: number };
-      } | undefined;
-
-      const groupName = linkInfo?.groupInfo?.name;
-      const totalMember = linkInfo?.groupInfo?.totalMember;
+      // Thử lấy info link trước (API cần object { link })
+      let groupName: string | undefined;
+      let totalMember: number | undefined;
+      try {
+        const linkInfo = await currentApi.getGroupLinkInfo({ link }) as {
+          name?: string; totalMember?: number;
+        } | undefined;
+        groupName   = linkInfo?.name;
+        totalMember = linkInfo?.totalMember;
+      } catch { /* info fetch failure is non-fatal */ }
 
       await currentApi.joinGroupLink(link);
 
@@ -727,15 +845,22 @@ export function setupTelegramHandler(
       await ctx.telegram.sendMessage(
         config.telegram.groupId,
         groupName
-          ? `✅ Đã tham gia nhóm <b>${groupName}</b>${memberText}!`
+          ? `✅ Đã tham gia nhóm <b>${escapeHtml(groupName)}</b>${memberText}!`
           : '✅ Đã gửi yêu cầu tham gia nhóm thành công!',
         { ...replyOpts, parse_mode: 'HTML' },
       );
-      // Invalidate group cache
       groupsCache.set([]);
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       console.error('[/joingroup]', err);
-      await ctx.telegram.sendMessage(config.telegram.groupId, '❌ Không thể tham gia nhóm. Link có thể đã hết hạn hoặc không hợp lệ.', replyOpts);
+      // code 178 = already a member, 240 = requires admin approval
+      if (errMsg.includes('178')) {
+        await ctx.telegram.sendMessage(config.telegram.groupId, '⚠️ Bạn đã là thành viên nhóm này rồi.', replyOpts);
+      } else if (errMsg.includes('240')) {
+        await ctx.telegram.sendMessage(config.telegram.groupId, '⏳ Nhóm yêu cầu duyệt thành viên. Yêu cầu tham gia đã được gửi đi.', replyOpts);
+      } else {
+        await ctx.telegram.sendMessage(config.telegram.groupId, '❌ Không thể tham gia nhóm. Link có thể đã hết hạn hoặc không hợp lệ.', replyOpts);
+      }
     }
   });
 
@@ -814,11 +939,19 @@ export function setupTelegramHandler(
         accountLine = '\n👤 Zalo: đã kết nối 🟢';
       }
     }
+    let localApiSection = '';
+    if (config.telegram.localServer) {
+      const apiDetail = await getLocalApiStatus(config.telegram.localServer).catch(() => '❓ Không kiểm tra được');
+      localApiSection = `\n\n🤖 <b>Local Bot API</b> (<code>${config.telegram.localServer}</code>)\n${apiDetail}`;
+    } else {
+      localApiSection = `\n\n🌐 <b>Bot API</b>: official <code>api.telegram.org</code> (50 MB limit)`;
+    }
     await ctx.telegram.sendMessage(
       config.telegram.groupId,
       `📊 <b>Trạng thái Bridge</b>${accountLine}\n` +
       `⏱ Uptime: <code>${uptimeStr}</code>\n` +
-      `📌 Topics: <b>${all.length}</b> (${groupCount} nhóm, ${dmCount} DM)`,
+      `📌 Topics: <b>${all.length}</b> (${groupCount} nhóm, ${dmCount} DM)` +
+      localApiSection,
       { ...replyOpts, parse_mode: 'HTML' },
     );
   });
@@ -923,6 +1056,21 @@ export function setupTelegramHandler(
       } catch (err) {
         console.error('[cb/af]', err);
         await ctx.answerCbQuery('❌ Gửi lời mời thất bại');
+      }
+      return;
+    }
+
+    // ── afr: accept friend request ────────────────────────────────────────────
+    if (data?.startsWith('afr:')) {
+      const userId = data.slice(4);
+      if (!currentApi) { await ctx.answerCbQuery('❌ Zalo chưa kết nối'); return; }
+      try {
+        await currentApi.acceptFriendRequest(userId);
+        await ctx.answerCbQuery('✅ Đã chấp nhận lời mời kết bạn!');
+        await ctx.editMessageReplyMarkup(undefined);
+      } catch (err) {
+        console.error('[cb/afr]', err);
+        await ctx.answerCbQuery('❌ Không thể chấp nhận lời mời');
       }
       return;
     }
@@ -1269,12 +1417,16 @@ export function setupTelegramHandler(
       }
 
       // helper: download TG file → send via uploadAttachment → cleanup
-      const TG_FILE_LIMIT = 20 * 1024 * 1024; // 20 MB — Telegram Bot API hard limit
+      // Local server with --local flag supports up to 2 GB; official API caps at 20 MB
+      const TG_FILE_LIMIT = config.telegram.localServer
+        ? 2 * 1024 * 1024 * 1024  // 2 GB
+        : 20 * 1024 * 1024;        // 20 MB
+      const TG_FILE_LIMIT_LABEL = config.telegram.localServer ? '2 GB' : '20 MB';
       const notifyTooBig = async (filename: string, sizeBytes?: number) => {
         const sizeMb = sizeBytes ? ` (${(sizeBytes / 1024 / 1024).toFixed(1)} MB)` : '';
         await notifyError(
           `sendAttachment(${filename})`,
-          new Error(`File${sizeMb} vượt giới hạn 20 MB của Telegram Bot API — không thể tải xuống`),
+          new Error(`File${sizeMb} vượt giới hạn ${TG_FILE_LIMIT_LABEL} của Telegram Bot API — không thể tải xuống`),
         );
       };
 
@@ -1285,7 +1437,6 @@ export function setupTelegramHandler(
         caption?: string,
         captionMentions?: Array<{ pos: number; uid: string; len: number }>,
       ) => {
-        // Telegram Bot API cannot download files > 20 MB
         if (fileSize !== undefined && fileSize > TG_FILE_LIMIT) {
           await notifyTooBig(filename, fileSize);
           return;
@@ -1299,18 +1450,41 @@ export function setupTelegramHandler(
         try {
           fileLink = await ctx.telegram.getFileLink(fileId);
         } catch (err: unknown) {
-          const isTooBig = err instanceof Error && err.message.includes('file is too big');
-          if (isTooBig) { await notifyTooBig(filename, fileSize); return; }
-          throw err;
+          const msg2 = err instanceof Error ? err.message : String(err);
+          if (msg2.includes('file is too big')) { await notifyTooBig(filename, fileSize); return; }
+          // Local server cannot resolve file_ids created by the official API (e.g. old messages).
+          // Fallback: query official Telegram API directly to get a download URL.
+          if (config.telegram.localServer && (msg2.includes('wrong file_id') || msg2.includes('temporarily unavailable'))) {
+            console.warn(`[TG→Zalo] Local server can't resolve file_id, falling back to official API: ${filename}`);
+            try {
+              const token = config.telegram.token;
+              const res = await (await import('axios')).default.get(
+                `https://api.telegram.org/bot${token}/getFile`,
+                { params: { file_id: fileId }, timeout: 10_000 },
+              );
+              const filePath: string | undefined = res.data?.result?.file_path;
+              if (!filePath) throw new Error('No file_path from official API');
+              fileLink = new URL(`https://api.telegram.org/file/bot${token}/${filePath}`);
+            } catch (fallbackErr) {
+              console.error('[TG→Zalo] Official API fallback failed:', fallbackErr);
+              await ctx.reply(`⚠️ Không thể tải file "${filename}". Hãy gửi lại file.`, { message_thread_id: topicId }).catch(() => {});
+              return;
+            }
+          } else {
+            throw err;
+          }
         }
         const localPath = await downloadToTemp(fileLink.toString(), filename);
         sentMsgStore.markSending(zaloId);
         try {
           console.log(`[TG→Zalo] Sending ${filename} → zaloId=${zaloId} type=${threadType}`);
+          // Allow ~1 MB/s minimum upload speed + 30s base; cap at 10 minutes
+          const fileSizeBytes = fileSize ?? 0;
+          const sendTimeoutMs = Math.min(Math.max(30_000, fileSizeBytes / 1024), 10 * 60_000);
           const withTimeout = <T>(p: Promise<T>) => Promise.race([
             p,
             new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('Send timeout (30s)')), 30_000),
+              setTimeout(() => reject(new Error(`Send timeout (${Math.round(sendTimeoutMs / 1000)}s)`)), sendTimeoutMs),
             ),
           ]);
 
@@ -1595,12 +1769,43 @@ export function setupTelegramHandler(
 
       if ('sticker' in msg && msg.sticker) {
         const sticker = msg.sticker;
-        // For animated (tgs) or video (webm) stickers, use the jpg thumbnail
-        // so Zalo receives a viewable image instead of a binary animation blob.
-        const useThumb = (sticker.is_animated || sticker.is_video) && sticker.thumbnail;
-        const fileId   = useThumb ? sticker.thumbnail!.file_id : sticker.file_id;
-        const ext      = useThumb ? '.jpg' : '.webp';
-        await sendAttachment(fileId, `sticker_${Date.now()}${ext}`);
+        if (sticker.is_video) {
+          // Video sticker (.webm) → convert to GIF so Zalo shows an animation
+          let webmPath: string | null = null;
+          let gifPath:  string | null = null;
+          try {
+            const fileLink = await ctx.telegram.getFileLink(sticker.file_id);
+            webmPath = await downloadToTemp(fileLink.toString(), `sticker_${Date.now()}.webm`);
+            gifPath  = await convertWebmToGif(webmPath);
+            sentMsgStore.markSending(zaloId);
+            try {
+              const sendResult = await api.sendMessage(
+                { msg: '', attachments: [gifPath] }, zaloId, threadType,
+              ) as { message?: { msgId?: number } | null; attachment?: Array<{ msgId?: number }> };
+              const zaloMsgId = sendResult?.message?.msgId ?? sendResult?.attachment?.[0]?.msgId;
+              if (zaloMsgId !== undefined) {
+                sentMsgStore.save(msg.message_id, { msgId: zaloMsgId, zaloId, threadType });
+              }
+            } finally {
+              sentMsgStore.unmarkSending(zaloId);
+            }
+          } catch (err) {
+            console.error('[TG→Zalo] sticker webm→gif failed, falling back to thumbnail:', err);
+            // Fallback: send jpg thumbnail
+            const thumbId = sticker.thumbnail?.file_id;
+            if (thumbId) await sendAttachment(thumbId, `sticker_${Date.now()}.jpg`);
+          } finally {
+            if (webmPath) await cleanTemp(webmPath);
+            if (gifPath)  await cleanTemp(gifPath);
+          }
+        } else {
+          // Animated sticker (.tgs/Lottie) → no lightweight converter, use jpg thumbnail
+          // Static sticker (.webp) → send as-is
+          const useThumb = sticker.is_animated && sticker.thumbnail;
+          const fileId   = useThumb ? sticker.thumbnail!.file_id : sticker.file_id;
+          const ext      = useThumb ? '.jpg' : '.webp';
+          await sendAttachment(fileId, `sticker_${Date.now()}${ext}`);
+        }
         return;
       }
 

@@ -19,8 +19,10 @@ A bidirectional message bridge between **Zalo** and **Telegram**, implemented in
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Running](#running)
+- [Large File Transfer](#large-file-transfer--20-mb)
 - [Bot Commands](#bot-commands)
 - [Project Structure](#project-structure)
+- [Data Files](#data-files)
 - [Security Considerations](#security-considerations)
 - [License](#license)
 
@@ -184,6 +186,88 @@ npm start
 ```
 
 On first run with no existing `credentials.json`, send `/login` inside any topic (or the General topic) of the bridged Telegram group. The bot will send a Zalo QR code image; scan it with the Zalo mobile app under **Settings → QR Code Login**.
+
+---
+
+## Large File Transfer (> 20 MB)
+
+By default, the official Telegram Bot API restricts file downloads to **20 MB**. To transfer larger files (up to **2 GB**), you can optionally run a **local Telegram Bot API server** on your machine.
+
+### Quick Start
+
+1. **Build or download the server** (see [Local Bot API Setup Guide](LOCAL_BOT_API_SETUP.md))
+2. **One-time logout** from official API:
+   ```bash
+   curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/logOut"
+   ```
+3. **Start the local server**:
+   ```bash
+   telegram-bot-api \
+     --api-id=<YOUR_API_ID> \
+     --api-hash=<YOUR_API_HASH> \
+     --local \
+     --dir=~/zalo-tg-bot-api/data \
+     --http-port=8081
+   ```
+4. **Update `.env`**:
+   ```env
+   # Enable local server mode (1 = use local server, 0 = use official API)
+   LOCAL_BOT_API=1
+
+   # URL of your local server
+   TG_LOCAL_SERVER=http://localhost:8081
+
+   # Your Telegram App credentials (from https://my.telegram.org/apps)
+   TG_API_ID=your_api_id
+   TG_API_HASH=your_api_hash
+   ```
+5. **Restart the bridge**:
+   ```bash
+   npm run build
+   npm start
+   ```
+
+### `LOCAL_BOT_API` Flag — Detailed Explanation
+
+This flag is the **master switch** that controls whether the bridge uses the local server or the official Telegram API.
+
+| Value | Behavior |
+|---|---|
+| `LOCAL_BOT_API=1` | Use local server at `TG_LOCAL_SERVER`. File limit: **2 GB**. |
+| `LOCAL_BOT_API=0` | Use official `api.telegram.org`. File limit: **50 MB** download / **20 MB** upload. |
+
+**Why this matters:**
+
+- When `LOCAL_BOT_API=1`, the bot connects to your local server (`localhost:8081` by default). The local server handles all Telegram traffic including file uploads/downloads with the 2 GB limit.
+- When `LOCAL_BOT_API=0` (or the flag is missing), the bot uses the standard official Telegram API. `TG_LOCAL_SERVER` is **ignored** even if set.
+- **Switching modes requires a bot logout/login cycle.** If you previously used the local server and switch back to `LOCAL_BOT_API=0`, you must first log the bot back into the official API:
+  ```bash
+  # While local server is still running, log back into official API:
+  curl "http://localhost:8081/bot<YOUR_BOT_TOKEN>/logOut"
+  # Then stop the local server and set LOCAL_BOT_API=0
+  ```
+- **File ID compatibility:** `file_id` values are different between the local server and the official API. Files sent when using one mode cannot be downloaded when the bot is switched to the other mode. The bridge handles this gracefully by automatically falling back to the official API to resolve old `file_id`s when running in local mode.
+- **VPS deployment:** If your VPS does not have the local Bot API server installed, simply set `LOCAL_BOT_API=0`. No other changes needed — `TG_LOCAL_SERVER` and `TG_API_ID`/`TG_API_HASH` are ignored.
+- **Upload timeout** is dynamically calculated based on file size (minimum 30s, ~1 MB/s minimum throughput, capped at 10 minutes) to handle large files reliably.
+
+### Features
+
+✅ Files up to **2 GB** (vs. 20 MB limit with official API)  
+✅ Direct file copy from local server (no download overhead)  
+✅ Toggle with `LOCAL_BOT_API=1/0` — no code changes needed  
+✅ Graceful fallback: old file_ids from official API are resolved automatically  
+✅ Auto file cleanup — files deleted from local server after successful delivery  
+
+### Full Setup Guide
+
+For detailed installation on **macOS, Linux, Windows**, see [**Local Bot API Setup Guide**](LOCAL_BOT_API_SETUP.md):
+- Prerequisites and dependencies
+- Build from source instructions
+- Systemd service setup (Linux)
+- Windows Task Scheduler setup
+- Troubleshooting and debugging
+
+*Vietnamese version: [Hướng dẫn thiết lập Local Bot API](LOCAL_BOT_API_SETUP.vi.md)*
 
 ---
 

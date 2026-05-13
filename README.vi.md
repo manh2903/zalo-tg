@@ -20,6 +20,7 @@ Cầu nối tin nhắn hai chiều giữa **Zalo** và **Telegram**, triển kha
 - [Cài đặt](#cài-đặt)
 - [Cấu hình](#cấu-hình)
 - [Chạy ứng dụng](#chạy-ứng-dụng)
+- [Chuyển tệp lớn](#chuyển-tệp-lớn--20-mb)
 - [Lệnh Bot](#lệnh-bot)
 - [Cấu trúc dự án](#cấu-trúc-dự-án)
 - [Bảo mật](#bảo-mật)
@@ -184,6 +185,86 @@ npm start
 ```
 
 Lần đầu chưa có `credentials.json`, gửi `/login` trong bất kỳ topic nào của group Telegram đã bridge. Bot sẽ gửi ảnh QR Zalo; quét bằng app Zalo tại **Cài đặt → Đăng nhập bằng QR**.
+
+---
+
+## Chuyển tệp lớn (> 20 MB)
+
+Mặc định, Telegram Bot API chính thức giới hạn tệp tải xuống ở **20 MB**. Để chuyển các tệp lớn hơn (lên đến **2 GB**), bạn có thể tùy chọn chạy một **máy chủ Telegram Bot API cục bộ** trên máy.
+
+### Bắt đầu nhanh
+
+1. **Xây dựng hoặc tải xuống máy chủ** (xem [Hướng dẫn thiết lập Local Bot API](LOCAL_BOT_API_SETUP.vi.md))
+2. **Đăng xuất một lần** khỏi API chính thức:
+   ```bash
+   curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/logOut"
+   ```
+3. **Khởi động máy chủ cục bộ**:
+   ```bash
+   telegram-bot-api \
+     --api-id=<YOUR_API_ID> \
+     --api-hash=<YOUR_API_HASH> \
+     --local \
+     --dir=~/zalo-tg-bot-api/data \
+     --http-port=8081
+   ```
+4. **Cập nhật `.env`**:
+   ```env
+   # Bật/tắt local server (1 = dùng local server, 0 = dùng official API)
+   LOCAL_BOT_API=1
+
+   # URL của local server
+   TG_LOCAL_SERVER=http://localhost:8081
+
+   # Thông tin xác thực Telegram App (lấy tại https://my.telegram.org/apps)
+   TG_API_ID=your_api_id
+   TG_API_HASH=your_api_hash
+   ```
+5. **Khởi động lại bridge**:
+   ```bash
+   npm run build
+   npm start
+   ```
+
+### Biến `LOCAL_BOT_API` — Giải thích chi tiết
+
+Đây là **công tắc chính** quyết định bridge dùng local server hay official Telegram API.
+
+| Giá trị | Hành vi |
+|---|---|
+| `LOCAL_BOT_API=1` | Dùng local server tại `TG_LOCAL_SERVER`. Giới hạn file: **2 GB**. |
+| `LOCAL_BOT_API=0` | Dùng official `api.telegram.org`. Giới hạn: download **50 MB** / upload **20 MB**. |
+
+**Tại sao quan trọng:**
+
+- Khi `LOCAL_BOT_API=1`, bot kết nối đến local server (mặc định `localhost:8081`). Server này xử lý toàn bộ traffic Telegram bao gồm upload/download file với giới hạn 2 GB.
+- Khi `LOCAL_BOT_API=0` (hoặc không có biến này), bot dùng Telegram API chính thức. Biến `TG_LOCAL_SERVER` sẽ **bị bỏ qua** dù có set hay không.
+- **Chuyển đổi giữa hai chế độ cần logout/login lại bot.** Nếu trước đó dùng local server và muốn chuyển về `LOCAL_BOT_API=0`, cần đăng xuất bot khỏi local server trước:
+  ```bash
+  # Trong khi local server còn chạy, logout về official API:
+  curl "http://localhost:8081/bot<YOUR_BOT_TOKEN>/logOut"
+  # Sau đó dừng local server và set LOCAL_BOT_API=0
+  ```
+- **Tương thích file_id:** `file_id` khác nhau giữa local server và official API. File gửi ở một chế độ không thể tải ở chế độ kia. Bridge tự xử lý điều này bằng cách fallback về official API để resolve các `file_id` cũ khi đang chạy ở local mode.
+- **Deploy lên VPS:** Nếu VPS không cài local Bot API server, chỉ cần set `LOCAL_BOT_API=0`. Không cần thay đổi gì thêm — các biến `TG_LOCAL_SERVER`, `TG_API_ID`, `TG_API_HASH` sẽ bị bỏ qua.
+- **Timeout upload** được tính động dựa trên kích thước file (tối thiểu 30s, tốc độ tối thiểu ~1 MB/s, tối đa 10 phút) để xử lý file lớn ổn định.
+
+### Tính năng
+
+✅ Tệp lên đến **2 GB** (so với giới hạn 20 MB của API chính thức)  
+✅ Sao chép tệp trực tiếp từ máy chủ cục bộ (không overhead tải xuống)  
+✅ Bật/tắt bằng `LOCAL_BOT_API=1/0` — không cần thay đổi code  
+✅ Fallback tự động: file_id cũ từ official API vẫn được resolve bình thường  
+✅ Tự động xóa file sau khi gửi thành công — không để lại file rác trên disk  
+
+### Hướng dẫn thiết lập đầy đủ
+
+Để cài đặt chi tiết trên **macOS, Linux, Windows**, xem [**Hướng dẫn thiết lập Local Bot API**](LOCAL_BOT_API_SETUP.vi.md):
+- Yêu cầu tiên quyết và phụ thuộc
+- Hướng dẫn xây dựng từ nguồn
+- Thiết lập dịch vụ Systemd (Linux)
+- Thiết lập Windows Task Scheduler
+- Khắc phục sự cố và gỡ lỗi
 
 ---
 

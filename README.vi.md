@@ -20,9 +20,11 @@ Cầu nối tin nhắn hai chiều giữa **Zalo** và **Telegram**, triển kha
 - [Cài đặt](#cài-đặt)
 - [Cấu hình](#cấu-hình)
 - [Chạy ứng dụng](#chạy-ứng-dụng)
+- [Xác thực](#xác-thực)
 - [Chuyển tệp lớn](#chuyển-tệp-lớn--20-mb)
 - [Lệnh Bot](#lệnh-bot)
 - [Cấu trúc dự án](#cấu-trúc-dự-án)
+- [File dữ liệu](#file-dữ-liệu)
 - [Bảo mật](#bảo-mật)
 
 ---
@@ -39,13 +41,16 @@ Hai phía giao tiếp qua một tập hợp các store trong bộ nhớ và trê
 ```
  Zalo WebSocket API
         |
-   zalo/client.ts         (xác thực, quản lý phiên)
+   zalo/client.ts         (xác thực, quản lý phiên Web API)
+        |
+   zalo/loginApp.ts       (đăng nhập PC App QR — phiên zaloapp.com)
+   zalo/appApi.ts         (gọi PC App API trực tiếp — rate-limit riêng biệt)
         |
    zalo/handler.ts        (decode sự kiện Zalo → Telegram)
         |
    store.ts               (msgStore, sentMsgStore, pollStore,
         |                  mediaGroupStore, zaloAlbumStore,
-        |                  userCache, friendsCache, topicStore)
+        |                  userCache, aliasCache, friendsCache, topicStore)
         |
    telegram/handler.ts    (decode cập nhật Telegram → Zalo)
         |
@@ -104,7 +109,7 @@ Hai phía giao tiếp qua một tập hợp các store trong bộ nhớ và trê
 
 **Thu hồi tin nhắn** — Sự kiện `undo` của Zalo kích hoạt `deleteMessage` trên Telegram. Lệnh `/recall` kích hoạt `api.undo` cho tin nhắn do bot gửi.
 
-**Mention** — Span `@mention` Zalo được bọc trong `<b>` trên Telegram. Entity `@username` và pattern `@Tên` văn bản thuần trên Telegram được resolve thành Zalo UID qua `userCache`. Caption ảnh/video cũng được xử lý mention.
+**Mention** — Span `@mention` Zalo được bọc trong `<b>` trên Telegram. Entity `@username` và pattern `@Tên` văn bản thuần trên Telegram được resolve thành Zalo UID qua `userCache`. **Biệt danh (alias)** — tên liên lạc đặt trong sổ địa chỉ Zalo — cũng được chấp nhận làm mục tiêu mention: `@BietDanh` sẽ resolve đúng UID dù tên hiển thị khác. Caption ảnh/video cũng được xử lý mention.
 
 ### Đồng bộ Poll
 
@@ -184,7 +189,48 @@ npm run build
 npm start
 ```
 
-Lần đầu chưa có `credentials.json`, gửi `/login` trong bất kỳ topic nào của group Telegram đã bridge. Bot sẽ gửi ảnh QR Zalo; quét bằng app Zalo tại **Cài đặt → Đăng nhập bằng QR**.
+---
+
+## Xác thực
+
+Bridge hỗ trợ hai phương thức đăng nhập Zalo độc lập. Cả hai đều có thể dùng bất cứ lúc nào qua lệnh bot tương ứng.
+
+### `/loginweb` — Web API (mặc định)
+
+Dùng phiên Web API chuẩn của zca-js. Đây là luồng tương tự lệnh `/login` gốc.
+
+1. Gửi `/loginweb` trong bất kỳ topic nào của group đã bridge.
+2. Bot reply ảnh QR Zalo.
+3. Quét bằng app Zalo tại **Cài đặt → Đăng nhập bằng QR**.
+4. Phiên được lưu vào `data/credentials.json`.
+
+**Rate limit:** Web API có giới hạn request theo endpoint (HTTP 221). Khi khởi động với nhiều nhóm, lỗi này được giảm thiểu bởi PC App API fallback mô tả bên dưới.
+
+### `/loginapp` — PC App API
+
+Dùng phiên Zalo PC App (`wpa.zaloapp.com` / cookie domain `zaloapp.com`). Phiên này được lưu riêng biệt và dùng cho các thao tác tra cứu thành viên nhóm với **bucket rate-limit riêng** so với Web API.
+
+1. Gửi `/loginapp` trong bất kỳ topic nào của group đã bridge.
+2. Bot reply ảnh QR (giao diện giống nhau).
+3. Quét bằng app Zalo — Zalo xử lý như đăng nhập từ PC App.
+4. Phiên được lưu vào `data/app-session.json` (chứa `zpw_enk`, `imei`, và cookie `zaloapp.com`).
+
+**Tại sao nên dùng `/loginapp`:**
+- `populateGroupMemberCache` lúc khởi động gọi `group-wpa.zaloapp.com` (domain PC App) thay vì Web API, tránh lỗi rate-limit (code 221) xảy ra khi nhiều nhóm được xử lý đồng thời.
+- Tra cứu tên thành viên (`profile-wpa.zaloapp.com/api/social/group/members`) cũng dùng phiên này.
+- Nếu không có `app-session.json`, bridge sẽ fallback về Web API một cách tự nhiên.
+
+### Nạp cache thành viên nhóm (3 tầng)
+
+Khi một nhóm được thấy lần đầu, `populateGroupMemberCache` resolve tên hiển thị theo thứ tự ưu tiên:
+
+| Tầng | Nguồn | Gọi API thêm? |
+|---|---|---|
+| 1 | `currentMems` nhúng trong response `getGroupInfo` | Không |
+| 2 | `profile-wpa.zaloapp.com/api/social/group/members` (PC App) | Có — bucket riêng |
+| 3 | `getUserInfo` Web API | Có — bị rate-limit |
+
+Tầng 2 và 3 chỉ được gọi cho các UID không có trong tầng 1 (thường không cần cho nhóm dưới ~200 thành viên).
 
 ---
 
@@ -272,7 +318,9 @@ Mặc định, Telegram Bot API chính thức giới hạn tệp tải xuống �
 
 | Lệnh | Mô tả |
 |---|---|
-| `/login` | Bắt đầu xác thực Zalo bằng QR code |
+| `/login` | Bắt đầu đăng nhập Zalo bằng QR (Web API — giống `/loginweb`) |
+| `/loginweb` | Đăng nhập Zalo bằng QR qua Web API; phiên lưu vào `credentials.json` |
+| `/loginapp` | Đăng nhập Zalo bằng QR qua PC App API; phiên lưu vào `app-session.json`. Bật chức năng tra cứu thành viên nhóm không bị rate-limit |
 | `/search <truy vấn>` | Tìm kiếm danh sách bạn bè Zalo; chọn kết quả để tạo topic DM |
 | `/recall` | Thu hồi tin nhắn đã gửi từ Telegram sang Zalo (reply vào tin cần thu hồi) |
 | `/topic list` | Liệt kê tất cả ánh xạ topic–cuộc trò chuyện đang hoạt động |
@@ -295,19 +343,27 @@ src/
 │                               - pollStore       (ánh xạ poll ↔ TG poll message)
 │                               - mediaGroupStore (buffer media group TG)
 │                               - zaloAlbumStore  (buffer album Zalo)
-│                               - userCache       (uid ↔ displayName)
+│                               - userCache       (uid ↔ displayName + group-scoped lookup)
+│                               - aliasCache      (uid ↔ alias + tra cứu ngược alias→uid)
 │                               - friendsCache    (danh sách bạn, TTL 5 phút)
 ├── telegram/
-│   ├── bot.ts                Instance Telegraf; thiết lập allowedUpdates.
+│   ├── bot.ts                Instance Telegraf; thiết lập allowedUpdates và bot commands.
 │   └── handler.ts            Xử lý tất cả cập nhật Telegram và forward sang Zalo.
 │                             Xử lý: text, media, voice, sticker, poll, location,
 │                             contact, reaction, callback_query, poll_answer.
+│                             Resolve mention: tên hiển thị → uid, rồi alias → uid.
 ├── zalo/
-│   ├── client.ts             Khởi tạo Zalo API và QR login flow.
+│   ├── client.ts             Khởi tạo Zalo API và QR login flow (Web API).
+│   ├── loginApp.ts           Luồng QR login PC App (phiên zaloapp.com).
+│   │                         Lưu data/app-session.json sau khi đăng nhập thành công.
+│   ├── appApi.ts             Helper gọi PC App API (group-wpa.zaloapp.com,
+│   │                         profile-wpa.zaloapp.com). Dùng cho tra cứu thành viên
+│   │                         nhóm không bị rate-limit. Tự động nhận diện AES-128/192/256.
 │   ├── types.ts              Interface TypeScript và hằng số ZALO_MSG_TYPES.
 │   └── handler.ts            Xử lý tất cả sự kiện Zalo listener và forward sang TG.
 │                             Xử lý: message (tất cả msgType), undo, reaction,
 │                             group_event (join/leave/poll/update_board).
+│                             populateGroupMemberCache: chiến lược tra cứu 3 tầng.
 └── utils/
     ├── format.ts             Escape HTML, áp dụng mention, helper caption.
     └── media.ts              Download file tạm, dọn dẹp, convert OGG→M4A.
@@ -316,6 +372,19 @@ src/
 ---
 
 ## File dữ liệu
+
+### `data/credentials.json`
+
+Phiên **Web API** của Zalo (được thiết lập bởi `/loginweb` hoặc `/login`). Chứa session token zca-js chuẩn — bảo vệ như thông tin đăng nhập tài khoản.
+
+### `data/app-session.json`
+
+Phiên **PC App** của Zalo (được thiết lập bởi `/loginapp`). Chứa:
+- `zpw_enk` — khóa mã hóa AES của phiên (base64; 16 byte = AES-128 tự nhận diện)
+- `imei` — định danh thiết bị
+- `cookies` — mảng cookie thô của `zaloapp.com`
+
+Phiên này được dùng riêng bởi `appApi.ts` cho các cuộc gọi đến `group-wpa.zaloapp.com` và `profile-wpa.zaloapp.com`. **Đã liệt kê trong `.gitignore`**; bảo vệ tương đương `credentials.json`.
 
 ### `data/topics.json`
 
@@ -363,8 +432,9 @@ Zalo đặt `realMsgId = 0` cho những tin nhắn không có ID phụ. Vì `Str
 
 ## Bảo mật
 
-- `.env` và `credentials.json` được liệt kê trong `.gitignore` và tuyệt đối không được commit lên version control.
-- `credentials.json` chứa session token Zalo tương đương với mật khẩu tài khoản. Cần bảo vệ với mức độ bảo mật tương đương.
+- `.env`, `credentials.json` và `app-session.json` được liệt kê trong `.gitignore` và tuyệt đối không được commit lên version control.
+- `credentials.json` chứa session token Zalo Web API tương đương với mật khẩu tài khoản. Cần bảo vệ với mức độ bảo mật tương đương.
+- `app-session.json` chứa phiên PC App Zalo tương đương với mật khẩu tài khoản. Áp dụng mức bảo vệ tương đương.
 - Bridge vận hành theo mô hình single-user: group Telegram phải là riêng tư và chỉ giới hạn cho thành viên tin cậy, vì bất kỳ thành viên nào cũng có thể gửi tin nhắn qua bridge.
 - Tất cả request HTTP tới Telegram và Zalo đều dùng TLS. Không có credential nào được ghi vào log.
 - Lệnh `/recall` không bị hạn chế trong group — bất kỳ thành viên nào cũng có thể thu hồi tin nhắn do bot gửi. Hãy hạn chế quyền admin bot hoặc tư cách thành viên group nếu đây là mối lo ngại.

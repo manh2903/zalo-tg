@@ -13,6 +13,7 @@ import { config } from '../config.js';
 import { downloadToTemp, cleanTemp, convertToM4a, extractVideoThumbnail, convertWebmToGif } from '../utils/media.js';
 import { triggerQRLogin } from '../zalo/client.js';
 import { triggerAppLogin } from '../zalo/loginApp.js';
+import { invalidateAppSession } from '../zalo/appApi.js';
 import { escapeHtml } from '../utils/format.js';
 
 // Bridge start time (module load = process start)
@@ -123,15 +124,17 @@ function resolveTgMentions(
     for (const e of entities) {
       if (e.type === 'mention') {
         const rawName = text.slice(e.offset + 1, e.offset + e.length); // strip leading @
-        const uid = zaloId
+        const uid = (zaloId
           ? userCache.resolveByNameInGroup(rawName, zaloId)
-          : userCache.resolveByName(rawName);
+          : userCache.resolveByName(rawName))
+          ?? aliasCache.resolveByAlias(rawName);
         if (uid) result.push({ pos: e.offset, uid, len: e.length });
       } else if (e.type === 'text_mention' && e.user) {
         const rawName = e.user.first_name + (e.user.last_name ? ` ${e.user.last_name}` : '');
-        const uid = zaloId
+        const uid = (zaloId
           ? userCache.resolveByNameInGroup(rawName, zaloId)
-          : userCache.resolveByName(rawName);
+          : userCache.resolveByName(rawName))
+          ?? aliasCache.resolveByAlias(rawName);
         if (uid) result.push({ pos: e.offset, uid, len: e.length });
       }
     }
@@ -150,9 +153,10 @@ function resolveTgMentions(
       const words = captured.split(' ');
       for (let end = words.length; end >= 1; end--) {
         const candidate = words.slice(0, end).join(' ');
-        const uid = zaloId
+        const uid = (zaloId
           ? userCache.resolveByNameInGroup(candidate, zaloId)
-          : userCache.resolveByName(candidate);
+          : userCache.resolveByName(candidate))
+          ?? aliasCache.resolveByAlias(candidate);
         if (uid) {
           result.push({ pos: m.index, uid, len: ('@' + candidate).length });
           break;
@@ -371,6 +375,7 @@ export function setupTelegramHandler(
         },
       });
 
+      invalidateAppSession();
       currentApi = newApi;
       void onZaloLogin(newApi).catch((e: unknown) => console.error('[/loginapp] onZaloLogin error:', e));
     } catch (err) {
@@ -924,13 +929,14 @@ export function setupTelegramHandler(
       );
       groupsCache.set([]);
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errCode = (err as { code?: number })?.code;
+      const errMsg  = err instanceof Error ? err.message : String(err);
       console.error('[/joingroup]', err);
       // code 178 = already a member, 240 = requires admin approval
-      if (errMsg.includes('178')) {
+      if (errCode === 178 || errMsg.includes('178')) {
         await ctx.telegram.sendMessage(config.telegram.groupId, '⚠️ Bạn đã là thành viên nhóm này rồi.', replyOpts);
-      } else if (errMsg.includes('240')) {
-        await ctx.telegram.sendMessage(config.telegram.groupId, '⏳ Nhóm yêu cầu duyệt thành viên. Yêu cầu tham gia đã được gửi đi.', replyOpts);
+      } else if (errCode === 240 || errMsg.toLowerCase().includes('waiting') || errMsg.includes('240')) {
+        await ctx.telegram.sendMessage(config.telegram.groupId, '⏳ Nhóm yêu cầu duyệt thành viên. Yêu cầu tham gia đã được gửi — chờ admin duyệt.', replyOpts);
       } else {
         await ctx.telegram.sendMessage(config.telegram.groupId, '❌ Không thể tham gia nhóm. Link có thể đã hết hạn hoặc không hợp lệ.', replyOpts);
       }
@@ -1148,6 +1154,35 @@ export function setupTelegramHandler(
       return;
     }
 
+    // ── gm: approve / reject group join request ──────────────────────────────
+    if (data?.startsWith('gm:')) {
+      const parts = data.split(':'); // gm:<action>:<groupId>:<uid>
+      const action  = parts[1]; // 'approve' or 'reject'
+      const groupId = parts[2];
+      const uid     = parts[3];
+      if (!uid || !groupId || !currentApi) { await ctx.answerCbQuery('❌ Zalo chưa kết nối'); return; }
+      try {
+        await currentApi.reviewPendingMemberRequest(
+          { members: [uid], isApprove: action === 'approve' },
+          groupId,
+        );
+        const label = action === 'approve' ? '✅ Đã duyệt' : '❌ Đã từ chối';
+        await ctx.answerCbQuery(label);
+        await ctx.editMessageReplyMarkup(undefined);
+        const prevText = ctx.callbackQuery.message && 'text' in ctx.callbackQuery.message
+          ? ctx.callbackQuery.message.text ?? ''
+          : '';
+        await ctx.editMessageText(
+          prevText + `\n\n${label}`,
+          { parse_mode: 'HTML' },
+        ).catch(() => undefined);
+      } catch (err) {
+        console.error('[cb/gm]', err);
+        await ctx.answerCbQuery('❌ Thao tác thất bại');
+      }
+      return;
+    }
+
     // ── jgi: join group from invite box ─────────────────────────────────────
     if (data?.startsWith('jgi:')) {
       const groupId = data.slice(4);
@@ -1158,8 +1193,13 @@ export function setupTelegramHandler(
         await ctx.editMessageReplyMarkup(undefined);
         groupsCache.set([]);
       } catch (err) {
+        const errCode = (err as { code?: number })?.code;
         console.error('[cb/jgi]', err);
-        await ctx.answerCbQuery('❌ Không thể tham gia nhóm');
+        if (errCode === 240) {
+          await ctx.answerCbQuery('⏳ Yêu cầu đã gửi — chờ admin duyệt');
+        } else {
+          await ctx.answerCbQuery('❌ Không thể tham gia nhóm');
+        }
       }
       return;
     }

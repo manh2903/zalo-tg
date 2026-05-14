@@ -4,6 +4,7 @@ import path from 'path';
 import QRCode from 'qrcode';
 
 import type { ZaloAPI, ZaloMessage, ZaloMediaContent, ZaloGroupInfoResponse } from './types.js';
+import { appGetGroupInfo, appGetGroupMembersInfo } from './appApi.js';
 import { ZALO_MSG_TYPES } from './types.js';
 import { store } from '../store.js';
 import { tgBot } from '../telegram/bot.js';
@@ -62,46 +63,88 @@ function parseBankCardHtml(html: string): BankCardInfo | null {
  */
 async function populateGroupMemberCache(api: ZaloAPI, groupId: string): Promise<void> {
   try {
-    const info = await api.getGroupInfo(groupId) as {
-      gridInfoMap?: Record<string, {
-        memVerList?: string[];
-        totalMember?: number;
-      }>;
-    };
-    const groupData = info?.gridInfoMap?.[groupId];
+    // --- Step 1: try PC App endpoint first (group-wpa.zaloapp.com, separate rate-limit) ---
+    let groupData = await appGetGroupInfo(groupId);
+
+    if (!groupData) {
+      // Fallback: zca-js web API (rate-limited)
+      const info = await api.getGroupInfo(groupId) as {
+        gridInfoMap?: Record<string, {
+          memVerList?: string[];
+          currentMems?: Array<{ id: string; dName?: string; zaloName?: string }>;
+          totalMember?: number;
+          hasMoreMember?: number;
+        }>;
+      };
+      groupData = info?.gridInfoMap?.[groupId] ?? null;
+    }
+
     if (!groupData) {
       console.warn(`[Zalo] getGroupInfo: no data for group ${groupId}`);
       return;
     }
 
-    // memVerList entries are "uid_version" — extract UIDs
-    const uids = (groupData.memVerList ?? [])
+    // --- Step 2: names already embedded in currentMems (zero extra API calls) ---
+    const knownNames = new Map<string, string>();
+    for (const m of (groupData.currentMems ?? [])) {
+      const name = m.dName?.trim() || m.zaloName?.trim();
+      if (m.id && name) knownNames.set(m.id, name);
+    }
+
+    // memVerList entries are "uid_version" — extract all UIDs
+    const allUids = (groupData.memVerList ?? [])
       .map(s => s.split('_')[0])
       .filter(Boolean);
-    if (uids.length === 0) {
+
+    if (allUids.length === 0) {
       console.warn(`[Zalo] group ${groupId}: empty memVerList (totalMember=${groupData.totalMember})`);
       return;
     }
 
-    // Batch-fetch display names (getUserInfo accepts up to ~50 per call)
-    const BATCH = 50;
+    // Save immediately for members already covered by currentMems
     let saved = 0;
-    for (let i = 0; i < uids.length; i += BATCH) {
-      const batch = uids.slice(i, i + BATCH);
-      const resp = await api.getUserInfo(batch) as {
-        changed_profiles?: Record<string, { displayName?: string; zaloName?: string }>;
-        unchanged_profiles?: Record<string, unknown>;
-      };
-      const profiles = resp?.changed_profiles ?? {};
-      // unchanged_profiles also has profile data
-      const unchanged = resp?.unchanged_profiles ?? {};
-      for (const uid of batch) {
-        const p = (profiles[uid] ?? unchanged[uid]) as { displayName?: string; zaloName?: string } | undefined;
-        const name = p?.displayName?.trim() || p?.zaloName?.trim();
-        if (uid && name) { userCache.saveForGroup(uid, name, groupId); saved++; }
+    for (const uid of allUids) {
+      const name = knownNames.get(uid);
+      if (name) { userCache.saveForGroup(uid, name, groupId); saved++; }
+    }
+
+    // --- Step 3: remaining UIDs — try PC App profile endpoint first, then fall back ---
+    const missingUids = allUids.filter(uid => !knownNames.has(uid));
+    if (missingUids.length > 0) {
+      // Try PC App endpoint (profile-wpa.zaloapp.com) — separate rate-limit bucket
+      const appNames = await appGetGroupMembersInfo(missingUids).catch(() => null);
+      const stillMissing: string[] = [];
+
+      for (const uid of missingUids) {
+        const name = appNames?.get(uid);
+        if (name) { userCache.saveForGroup(uid, name, groupId); saved++; }
+        else stillMissing.push(uid);
+      }
+
+      // Final fallback: zca-js getUserInfo (web API)
+      if (stillMissing.length > 0) {
+        const BATCH = 50;
+        for (let i = 0; i < stillMissing.length; i += BATCH) {
+          const batch = stillMissing.slice(i, i + BATCH);
+          const resp = await api.getUserInfo(batch) as {
+            changed_profiles?: Record<string, { displayName?: string; zaloName?: string }>;
+            unchanged_profiles?: Record<string, unknown>;
+          };
+          const profiles = resp?.changed_profiles ?? {};
+          const unchanged = resp?.unchanged_profiles ?? {};
+          for (const uid of batch) {
+            const uidKey = uid.includes('_') ? uid : uid + '_0';
+            const p = (profiles[uidKey] ?? profiles[uid] ?? unchanged[uidKey] ?? unchanged[uid]) as
+              { displayName?: string; zaloName?: string } | undefined;
+            const name = p?.displayName?.trim() || p?.zaloName?.trim();
+            if (uid && name) { userCache.saveForGroup(uid, name, groupId); saved++; }
+          }
+        }
       }
     }
-    console.log(`[Zalo] Cached ${saved}/${uids.length} members for group ${groupId}`);
+
+    console.log(`[Zalo] Cached ${saved}/${allUids.length} members for group ${groupId}` +
+      (missingUids.length ? ` (currentMems: ${knownNames.size}, extra fetch: ${missingUids.length})` : ' (all from currentMems)'));
   } catch (err) {
     console.warn(`[Zalo] populateGroupMemberCache failed for ${groupId}:`, err);
   }
@@ -375,13 +418,18 @@ const _memberCacheLoaded = new Set<string>();
 const _inFlightMsgIds = new Set<string>();
 
 export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
-  // Pre-populate userCache for all existing group topics on startup
-  for (const entry of store.all()) {
-    if (entry.type === 1 /* Group */) {
-      void populateGroupMemberCache(api, entry.zaloId);
-      _memberCacheLoaded.add(entry.zaloId);
-    }
+  // Pre-populate userCache for all existing group topics on startup.
+  // Stagger calls by 2 s each to avoid triggering the rate limiter (code 221).
+  const startupGroups = store.all().filter(e => e.type === 1 /* Group */);
+  for (const entry of startupGroups) {
+    _memberCacheLoaded.add(entry.zaloId);
   }
+  void (async () => {
+    for (let i = 0; i < startupGroups.length; i++) {
+      if (i > 0) await new Promise(r => setTimeout(r, 0));
+      void populateGroupMemberCache(api, startupGroups[i].zaloId);
+    }
+  })();
 
   // Load alias list (tên danh bạ) BEFORE attaching listeners so that the first
   // message event already has aliases available for topic naming.
@@ -1399,6 +1447,69 @@ ${escapeHtml(photoCaption)}`
       const data    = event?.data;
       const groupId = String(event?.threadId ?? data?.groupId ?? '');
       if (!groupId) return;
+
+      // ── Join request: someone wants to join the group ─────────────────────
+      if (type === 'join_request') {
+        const uids: string[] = data?.uids ?? [];
+        if (!uids.length) return;
+
+        // Check admin status — must call web API (adminIds not in AppGroupData)
+        let adminIds: string[] = [];
+        let creatorId = '';
+        try {
+          const fullInfo = await api.getGroupInfo(groupId) as {
+            gridInfoMap?: Record<string, { adminIds?: string[]; creatorId?: string }>;
+          };
+          const gInfo = fullInfo?.gridInfoMap?.[groupId];
+          adminIds = gInfo?.adminIds ?? [];
+          creatorId = gInfo?.creatorId ?? '';
+        } catch { /* ignore */ }
+
+        const ownUid = String(api.getOwnId?.() ?? '');
+        const isAdmin = ownUid && (adminIds.includes(ownUid) || creatorId === ownUid);
+        if (!isAdmin) {
+          console.log(`[ZaloHandler] join_request group=${groupId}: bot is not admin, skip`);
+          return;
+        }
+
+        const topicId = store.getTopicByZalo(groupId, 1 /* Group */);
+        if (topicId === undefined) return;
+
+        const totalPending: number = data?.totalPending ?? uids.length;
+
+        for (const uid of uids) {
+          let displayName = uid;
+          try {
+            const resp = await api.getUserInfo(uid) as {
+              changed_profiles?:   Record<string, { displayName?: string; zaloName?: string }>;
+              unchanged_profiles?: Record<string, { displayName?: string; zaloName?: string }>;
+            };
+            const uidKey = uid.includes('_') ? uid : `${uid}_0`;
+            const profile =
+              resp?.changed_profiles?.[uidKey]   ?? resp?.changed_profiles?.[uid]   ??
+              resp?.unchanged_profiles?.[uidKey] ?? resp?.unchanged_profiles?.[uid];
+            displayName = profile?.displayName?.trim() || profile?.zaloName?.trim() || uid;
+          } catch { /* ignore */ }
+
+          const text = `🔔 <b>${escapeHtml(displayName)}</b> (<code>${uid}</code>) muốn tham gia nhóm.\n\nTổng đang chờ duyệt: ${totalPending}`;
+          await tg.sendMessage(
+            config.telegram.groupId,
+            text,
+            {
+              message_thread_id: topicId,
+              parse_mode: 'HTML',
+              reply_markup: {
+                inline_keyboard: [[
+                  { text: '✅ Duyệt', callback_data: `gm:approve:${groupId}:${uid}` },
+                  { text: '❌ Từ chối', callback_data: `gm:reject:${groupId}:${uid}` },
+                ]],
+              },
+            },
+          );
+        }
+        console.log(`[ZaloHandler] join_request group=${groupId} uids=${uids.join(',')} (admin=${ownUid})`);
+        return;
+      }
 
       // ── Poll vote: UPDATE_BOARD with BoardType.Poll ────────────────────────
       if (type === 'update_board' || type === 'remove_board') {

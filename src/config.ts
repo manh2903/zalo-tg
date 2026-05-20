@@ -54,6 +54,11 @@ export const config = {
       ?? 'Ban la tro ly cham soc khach hang. Tra loi ngan gon, lich su, dung ngon ngu cua khach.',
     maxTokens: envNumber('AI_MAX_TOKENS', 300),
     timeoutMs: envNumber('AI_TIMEOUT_MS', 15_000),
+    // ── Anthropic Claude support ────────────────────────────────────────────
+    // Set ANTHROPIC_API_KEY to use Claude. When set, Anthropic API takes priority
+    // over the OpenAI-compatible API (AI_API_KEY / AI_BASE_URL).
+    anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? '',
+    anthropicBaseUrl: (process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com').replace(/\/$/, ''),
   },
   webhook: {
     enabled: envFlag('WEBHOOK_ENABLED', envFlag('GRAFANA_WEBHOOK_ENABLED')),

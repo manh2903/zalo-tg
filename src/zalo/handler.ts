@@ -11,9 +11,9 @@ import { store } from '../store.js';
 import { tgBot } from '../telegram/bot.js';
 import { config } from '../config.js';
 import { downloadToTemp, cleanTemp } from '../utils/media.js';
-import { applyMentionsHtml, applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
+import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
-import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, reactionSummaryStore, aliasCache, type ZaloQuoteData } from '../store.js';
+import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, type ZaloQuoteData } from '../store.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { autoReplyStore } from '../autoReply.js';
 import { generateAiReply, isAiConfigured } from '../ai/client.js';
@@ -229,6 +229,12 @@ async function resolveUserDisplayName(api: ZaloAPI, uid: string | undefined, fal
   const cleanUid = uid?.trim();
   if (!cleanUid) return fallback;
 
+  const friend = friendsCache.get(cleanUid);
+  const contactName = friend?.alias?.trim()
+    || friend?.displayName?.trim()
+    || aliasCache.get(cleanUid)?.trim();
+  if (contactName) return contactName;
+
   const cached = userCache.getName(cleanUid);
   if (cached?.trim()) return cached;
 
@@ -258,6 +264,25 @@ async function resolveUserDisplayName(api: ZaloAPI, uid: string | undefined, fal
   return (fallback && fallback !== 'ai đó') ? fallback : (cleanUid || fallback);
 }
 
+async function maybeRenameExistingDmTopic(
+  topicId: number,
+  zaloId: string,
+  displayName: string,
+): Promise<void> {
+  const entry = store.getEntryByTopic(topicId);
+  if (!entry || entry.type !== ThreadType.User || entry.name === displayName) return;
+
+  const nextName = topicName(displayName, ThreadType.User);
+  try {
+    await tg.editForumTopic(config.telegram.groupId, topicId, { name: nextName });
+    store.updateName(topicId, displayName);
+    console.log(`[Zalo→TG] Renamed DM topic for ${zaloId}: "${entry.name}" → "${displayName}"`);
+  } catch (err) {
+    if (isTopicDeletedError(err)) throw err;
+    console.warn(`[Zalo→TG] Failed to rename DM topic ${topicId} for ${zaloId}:`, err);
+  }
+}
+
 async function getOrCreateTopic(
   zaloId: string,
   type: 0 | 1,
@@ -267,7 +292,10 @@ async function getOrCreateTopic(
 ): Promise<number> {
   if (!forceRecreate) {
     const existing = store.getTopicByZalo(zaloId, type);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      await maybeRenameExistingDmTopic(existing, zaloId, displayName);
+      return existing;
+    }
   }
 
   const pendingKey = `${type}:${zaloId}`;
@@ -508,16 +536,40 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
     }
   })();
 
-  // Load alias list (tên danh bạ) BEFORE attaching listeners so that the first
-  // message event already has aliases available for topic naming.
+  // Load address-book names BEFORE attaching listeners so that the first
+  // message event already has names available for topic naming.
+  // getAliasList only returns explicitly set aliases (small subset), while
+  // getAllFriends returns the full contact list with displayName already using
+  // the saved contact name when present.
   try {
-    const result = await api.getAliasList() as { items?: Array<{ userId: string; alias: string }> };
-    if (result?.items?.length) {
-      aliasCache.setAll(result.items);
-      console.log(`[Zalo] Loaded ${result.items.length} aliases from address book`);
+    let aliasCount = 0;
+    const aliasResult = await api.getAliasList() as { items?: Array<{ userId: string; alias: string }> };
+    if (aliasResult?.items?.length) {
+      aliasCache.setAll(aliasResult.items);
+      aliasCount = aliasResult.items.length;
     }
+
+    let friendCount = 0;
+    const friends = await api.getAllFriends() as Array<{
+      userId: string;
+      displayName?: string;
+      zaloName?: string;
+      username?: string;
+    }>;
+    if (Array.isArray(friends) && friends.length) {
+      friendsCache.set(friends.map(f => ({
+        userId:      f.userId,
+        // zca-js User.displayName is the logged-in account's address-book label.
+        // zaloName is the public profile name. Do NOT overwrite displayName with
+        // getAliasList-only aliases, or we lose saved contact names such as "Tỷ cưng".
+        displayName: (f.displayName || f.zaloName || f.username || f.userId).trim(),
+      })));
+      friendCount = friends.length;
+    }
+
+    console.log(`[Zalo] Loaded ${aliasCache.size()} contact names (${aliasCount} aliases, ${friendCount} friends)`);
   } catch (err) {
-    console.warn('[Zalo] Failed to load alias list:', err);
+    console.warn('[Zalo] Failed to load address-book names:', err);
   }
 
   try {
@@ -532,10 +584,34 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
   api.listener.on('message', async (msg: ZaloMessage) => {
     try {
-      // Skip messages sent by the bot (TG→Zalo echo) but NOT messages
-      // the user sends directly from the Zalo app.
-      // We check both sentMsgStore (post-save) and isSendingTo (race window).
+      // Skip TG→Zalo echo (re-emitted by Zalo server) but forward
+      // real self messages sent directly from the Zalo app.
       if (msg.isSelf) {
+        // Hydrate quote metadata from self echo:
+        // TG→Zalo media is first stored with placeholder quote data; when echo
+        // arrives we replace it with real msgType/content so future replies in
+        // Telegram produce native quote previews in Zalo.
+        const _tgId = msgStore.getTgMsgId(msg.data.msgId)
+          ?? (msg.data.realMsgId ? msgStore.getTgMsgId(msg.data.realMsgId) : undefined)
+          ?? ((msg.data.cliMsgId && msg.data.cliMsgId !== '0')
+            ? msgStore.getTgMsgId(msg.data.cliMsgId)
+            : undefined);
+
+        if (_tgId !== undefined) {
+          const { text: _echoText, media: _echoMedia } = parseContent(msg.data.content);
+          const _echoContent = _echoText !== null ? _echoText : (_echoMedia as Record<string, unknown>);
+          msgStore.updateQuoteFromEcho(_tgId, {
+            msgId: msg.data.msgId || msg.data.realMsgId || '',
+            cliMsgId: msg.data.cliMsgId ?? '',
+            msgType: msg.data.msgType ?? ZALO_MSG_TYPES.TEXT,
+            content: _echoContent,
+            ts: msg.data.ts,
+            ttl: msg.data.ttl ?? 0,
+          });
+        }
+
+        // If this msgId is already tracked in sentMsgStore OR we're in the
+        // middle of sending to this Zalo thread → it's an echo, skip.
         const selfMsgIds = [msg.data.msgId, msg.data.realMsgId]
           .filter((id): id is string => typeof id === 'string' && id.length > 0);
         const isEcho =
@@ -543,10 +619,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           || selfMsgIds.some(id => sentMsgStore.isZaloOnly(id))
           || sentMsgStore.isSendingTo(msg.threadId);
         if (isEcho) {
-          console.log(`[Zalo→TG] Skip bot echo (${selfMsgIds.join(', ')})`);
+          console.log(`[Zalo→TG] Skip echo self message (${msg.data.msgId})`);
           return;
         }
-        // isSelf but NOT a bot echo → user sent from Zalo app, forward to TG
+        // Real self message from Zalo app — fall through and forward to Telegram
       }
 
       // Skip duplicate deliveries — Zalo re-emits the same message event when
@@ -566,7 +642,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
       const zaloId     = msg.threadId;
       const type       = msg.type as 0 | 1;
-      const senderName = msg.data.dName ?? msg.data.uidFrom;
+      const ownUid     = String(api.getOwnId?.() ?? '');
+      const senderUid  = msg.isSelf && ownUid ? ownUid : (msg.data.uidFrom ?? '');
+      const senderName = msg.isSelf ? 'Bạn' : (msg.data.dName ?? msg.data.uidFrom);
       const msgType    = msg.data.msgType ?? ZALO_MSG_TYPES.TEXT;
 
       if (type === ThreadType.Group && await isMutedZaloGroup(api, zaloId)) {
@@ -578,13 +656,6 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       if (type === 1 && !_memberCacheLoaded.has(zaloId)) {
         _memberCacheLoaded.add(zaloId);
         void populateGroupMemberCache(api, zaloId);
-      }
-
-      // Keep userCache up-to-date so TG→Zalo mention resolution works
-      if (type === ThreadType.Group) {
-        userCache.saveForGroup(msg.data.uidFrom, senderName, zaloId);
-      } else {
-        userCache.save(msg.data.uidFrom, senderName);
       }
 
       // Parse content early so we can start media download in parallel with topic resolution
@@ -610,18 +681,34 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         : null;
 
       // Resolve display name:
-      //   - Group: use group name from getGroupInfo
-      //   - DM: use the PEER's name (zaloId = peer UID), not the sender's name
+      //   - Group: use group name from getGroupInfo for topic, but use the sender's
+      //     contact-book name in message captions/headers when available.
+      //   - DM: use the PEER's contact-book name (zaloId = peer UID), not the raw sender dName.
+      // NOTE: We do NOT pass `senderName` (msg.data.dName) as fallback to
+      // resolveUserDisplayName because Zalo's dName field is unreliable — it can
+      // contain filenames or metadata (e.g. "My Documents") instead of the sender's
+      // real name. The default fallback chain (UID → 'ai đó') is safer.
       let displayName = senderName;
+      let bridgeSenderName = msg.isSelf ? senderName : await resolveUserDisplayName(api, senderUid);
       let groupAvatarUrl: string | undefined;
       if (type === ThreadType.Group) {
         const info = await getCachedGroupInfo(api, zaloId);
         displayName = info.name || senderName;
         groupAvatarUrl = info.avt;
       } else {
-        // For DMs, zaloId is the peer's UID — resolve their real name then apply alias
-        const realName = await resolveUserDisplayName(api, zaloId, senderName);
-        displayName = aliasCache.label(zaloId, realName);
+        // For DMs, zaloId is the peer's UID — resolve their real name for the topic name.
+        // bridgeSenderName is already set correctly above (sender's name, or 'Bạn' if isSelf).
+        const realName = await resolveUserDisplayName(api, zaloId);
+        displayName = realName;
+      }
+
+      // Keep userCache up-to-date so TG→Zalo mention resolution works.
+      // Use the resolved bridgeSenderName rather than the raw senderName (dName)
+      // to avoid caching metadata-like values (e.g. "My Documents").
+      if (type === ThreadType.Group && senderUid) {
+        userCache.saveForGroup(senderUid, bridgeSenderName, zaloId);
+      } else if (senderUid) {
+        userCache.save(senderUid, bridgeSenderName);
       }
 
       const topicId = await getOrCreateTopic(zaloId, type, displayName, groupAvatarUrl);
@@ -629,26 +716,36 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       // Resolve Telegram reply target from incoming Zalo quote (if any)
       let tgReplyMsgId: number | undefined;
       if (msg.data.quote) {
-        const globalId = String(msg.data.quote.globalMsgId);
-        // Primary: messages received from Zalo and forwarded to TG.
-        // IMPORTANT: Zalo globalMsgId is NOT unique across groups — validate the found
-        // mapping belongs to the same thread to avoid quoting a message from a different group.
-        const _candidateTg = msgStore.getTgMsgId(globalId);
-        if (_candidateTg !== undefined) {
-          const _quoteData = msgStore.getQuote(_candidateTg);
-          if (!_quoteData || _quoteData.zaloId === zaloId) {
-            tgReplyMsgId = _candidateTg;
-          } else {
-            console.warn(`[Zalo→TG] Quote globalMsgId=${globalId} maps to thread ${_quoteData.zaloId} but current thread is ${zaloId} — ignoring stale cross-group mapping`);
+        // Zalo sets globalMsgId=0 for DMs — fall back to cliMsgId in that case.
+        // Build a list of candidate IDs to try in order.
+        const _candidateIds: string[] = [];
+        const _g = msg.data.quote.globalMsgId;
+        const _c = msg.data.quote.cliMsgId;
+        if (_g && _g !== 0) _candidateIds.push(String(_g));
+        if (_c && _c !== 0) _candidateIds.push(String(_c));
+
+        for (const globalId of _candidateIds) {
+          if (tgReplyMsgId !== undefined) break;
+          // Primary: messages received from Zalo and forwarded to TG.
+          // IMPORTANT: Zalo globalMsgId is NOT unique across groups — validate the found
+          // mapping belongs to the same thread to avoid quoting a message from a different group.
+          const _candidateTg = msgStore.getTgMsgId(globalId);
+          if (_candidateTg !== undefined) {
+            const _quoteData = msgStore.getQuote(_candidateTg);
+            if (!_quoteData || _quoteData.zaloId === zaloId) {
+              tgReplyMsgId = _candidateTg;
+              break;
+            } else {
+              console.warn(`[Zalo→TG] Quote msgId=${globalId} maps to thread ${_quoteData.zaloId} but current thread is ${zaloId} — ignoring stale cross-group mapping`);
+            }
           }
-        }
-        // Fallback: messages we sent from TG to Zalo (reverse lookup), also validate thread
-        if (tgReplyMsgId === undefined) {
+          // Fallback: messages we sent from TG to Zalo (reverse lookup), also validate thread
           const _sentTg = sentMsgStore.getByZaloMsgId(globalId);
           if (_sentTg !== undefined) {
             const _sentInfo = sentMsgStore.get(_sentTg);
             if (!_sentInfo || _sentInfo.zaloId === zaloId) {
               tgReplyMsgId = _sentTg;
+              break;
             }
           }
         }
@@ -663,7 +760,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         tgBase.reply_parameters = { message_id: tgReplyMsgId, allow_sending_without_reply: true };
       }
 
-      const caption = groupCaption(senderName);
+      const caption = groupCaption(bridgeSenderName);
       const tgOpts  = { ...tgBase, parse_mode: 'HTML' as const, caption };
 
       // Build quote data + mapping helper — saved after every successful TG send
@@ -675,7 +772,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       const zaloQuoteData: ZaloQuoteData = {
         msgId:    msg.data.msgId,
         cliMsgId: msg.data.cliMsgId ?? '',
-        uidFrom:  msg.data.uidFrom,
+        uidFrom:  senderUid,
         ts:       msg.data.ts,
         msgType:  msgType,
         // For text messages (content is a plain string), keep it as-is so zca-js
@@ -693,30 +790,59 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         msgStore.save(sent.message_id, zaloMsgIds, zaloQuoteData);
       };
 
-      // ── 1. Plain text ──────────────────────────────────────────────────────
+      // ── 1. Plain text / rich text ─────────────────────────────────────────
       if (msgType === ZALO_MSG_TYPES.TEXT || (text !== null)) {
-        const body = text ?? (typeof msg.data.content === 'string' ? msg.data.content : '');
+        // Zalo rich-text messages still use msgType "webchat", but content is
+        // an object like { title, action: "rtf", params: "{styles:...}" }.
+        // Without using media.title here, formatted announcements silently drop.
+        const body = text
+          ?? ((typeof msg.data.content === 'string' ? msg.data.content : '')
+            || media.title
+            || '');
         if (!body.trim()) return;
         const mentions = msg.data.mentions;
 
-        // Parse Zalo text-style metadata (bold, italic, underline, strike)
-        // The server stores it as a JSON string in the `textProperties` field
-        // which is not typed in TMessage but IS present in the raw data.
+        // Parse Zalo text-style metadata (bold, italic, underline, strike).
+        // Rich text may store styles in msg.data.textProperties OR media.params.
         let styles: ZaloStyle[] | undefined;
-        try {
-          const rawProps = (msg.data as unknown as Record<string, unknown>).textProperties;
-          if (typeof rawProps === 'string' && rawProps) {
-            const parsed = JSON.parse(rawProps) as { styles?: ZaloStyle[] };
-            if (Array.isArray(parsed.styles) && parsed.styles.length > 0) {
-              styles = parsed.styles;
+        for (const rawProps of [
+          (msg.data as unknown as Record<string, unknown>).textProperties,
+          media.params,
+        ]) {
+          try {
+            if (typeof rawProps === 'string' && rawProps) {
+              const parsed = JSON.parse(rawProps) as { styles?: ZaloStyle[] };
+              if (Array.isArray(parsed.styles) && parsed.styles.length > 0) {
+                styles = parsed.styles;
+                break;
+              }
             }
-          }
-        } catch { /* ignore malformed textProperties */ }
+          } catch { /* ignore malformed style metadata */ }
+        }
 
-        const bodyHtml = (mentions?.length || styles?.length)
-          ? applyZaloMarkupHtml(truncate(body), mentions, styles)
-          : escapeHtml(truncate(body));
-        const tgText = formatGroupMsgHtml(senderName, bodyHtml);
+        const safeBody = truncate(body);
+        const safeStyles = styles
+          ?.filter(s => s.start < safeBody.length)
+          .map(s => ({ ...s, len: Math.min(s.len, safeBody.length - s.start) }));
+        const safeMentions = mentions
+          ?.filter(m => m.pos < safeBody.length)
+          .map(m => {
+            const len = Math.min(m.len, safeBody.length - m.pos);
+            const contactName = m.type === 0
+              ? (friendsCache.get(m.uid)?.alias?.trim()
+                || friendsCache.get(m.uid)?.displayName?.trim()
+                || aliasCache.get(m.uid)?.trim())
+              : undefined;
+            return {
+              ...m,
+              len,
+              label: contactName ? `@${contactName}` : undefined,
+            };
+          });
+        const bodyHtml = (safeMentions?.length || safeStyles?.length)
+          ? applyZaloMarkupHtml(safeBody, safeMentions, safeStyles)
+          : escapeHtml(safeBody);
+        const tgText = formatGroupMsgHtml(bridgeSenderName, bodyHtml);
         const sent = await tg.sendMessage(
           config.telegram.groupId,
           tgText,
@@ -789,17 +915,16 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const photoCaption = media.title?.trim() || undefined;
 
         const childnumber: number = (media as { childnumber?: number }).childnumber ?? 0;
-        const albumKey = `${zaloId}:${msg.data.uidFrom}`;
+        const albumKey = `${zaloId}:${senderUid}`;
 
         // If childnumber > 0 OR there's already a buffer for this key → album mode
-        const hasBuffer = (typeof zaloAlbumStore as unknown as { _has?: (k: string) => boolean })._has?.(albumKey);
-        void hasBuffer; // unused, we detect via the add callback
+        // (detected via the add callback which reuses or creates the buffer)
 
         zaloAlbumStore.add(
           albumKey,
           url,
           zaloMsgIds,
-          { senderName, topicId, tgBase, zaloQuote: zaloQuoteData },
+          { senderName: bridgeSenderName, topicId, tgBase, zaloQuote: zaloQuoteData },
           async (buf) => {
             if (buf.urls.length === 1) {
               // Single photo — reuse eagerly started download (likely already done)
@@ -841,7 +966,6 @@ ${escapeHtml(photoCaption)}`
                   : groupCaption(buf.senderName);
                 // Telegram limits media groups to 10 items — split into batches
                 const BATCH = 10;
-                let firstSaved = false;
                 for (let i = 0; i < localPaths.length; i += BATCH) {
                   const batch = localPaths.slice(i, i + BATCH);
                   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -855,11 +979,10 @@ ${escapeHtml(photoCaption)}`
                     mediaItems,
                     { message_thread_id: buf.topicId } as Parameters<typeof tg.sendMediaGroup>[2],
                   );
-                  // Save mapping for the very first photo (for reply chain)
-                  if (!firstSaved && sentMsgs.length > 0) {
-                    firstSaved = true;
-                    // Use buf.zaloQuote (correct cliMsgId + parsed media object)
-                    msgStore.save(sentMsgs[0]!.message_id, buf.zaloMsgIds, buf.zaloQuote!);
+                  // Save mapping for every photo so replying to ANY album photo
+                  // produces a valid Zalo quote
+                  for (const sentMsg of sentMsgs) {
+                    msgStore.save(sentMsg.message_id, buf.zaloMsgIds, buf.zaloQuote!);
                   }
                 }
               } finally {
@@ -867,6 +990,7 @@ ${escapeHtml(photoCaption)}`
               }
             }
           },
+          childnumber,
         );
 
         return;
@@ -985,7 +1109,7 @@ ${escapeHtml(photoCaption)}`
             let sent: { message_id: number };
             if (isAnimated) {
               // Animated stickers are sprite sheets — send as photo with label
-              const animCaption = `${groupCaption(senderName)} <i>(sticker động 🎥)</i>`;
+              const animCaption = `${groupCaption(bridgeSenderName)} <i>(sticker động 🎥)</i>`;
               const stream = createReadStream(localPath);
               sent = await tg.sendPhoto(config.telegram.groupId, { source: stream }, {
                 ...tgBase,
@@ -1039,7 +1163,7 @@ ${escapeHtml(photoCaption)}`
           return;
         }
         const safeTitle = escapeHtml(title);
-        const linkText  = `${groupCaption(senderName)}\n<a href="${href}">${safeTitle}</a>`;
+        const linkText  = `${groupCaption(bridgeSenderName)}\n<a href="${href}">${safeTitle}</a>`;
         const sent = await tg.sendMessage(config.telegram.groupId, linkText, {
           ...tgBase,
           parse_mode: 'HTML',
@@ -1072,7 +1196,7 @@ ${escapeHtml(photoCaption)}`
                 if (info.bankName)      caption += `\nNgân hàng: <b>${info.bankName}</b>`;
                 if (info.accountNumber) caption += `\nSTK: <code>${info.accountNumber}</code>`;
                 if (info.holderName)    caption += `\nChủ TK: <b>${info.holderName}</b>`;
-                const fullCaption = `${groupCaption(senderName)}\n${caption}`;
+                const fullCaption = `${groupCaption(bridgeSenderName)}\n${caption}`;
                 const sent = await tg.sendPhoto(
                   config.telegram.groupId,
                   { source: qrBuf },
@@ -1110,7 +1234,7 @@ ${escapeHtml(photoCaption)}`
         };
         const icon = ACTION_ICONS[media.action ?? ''] ?? '📋';
         const body = `${icon} ${label}`;
-        const text = `${groupCaption(senderName)}\n${body}`;
+        const text = `${groupCaption(bridgeSenderName)}\n${body}`;
         const sent = await tg.sendMessage(config.telegram.groupId, text, {
           ...tgBase,
           parse_mode: 'HTML',
@@ -1140,7 +1264,7 @@ ${escapeHtml(photoCaption)}`
           // Send sender name as a follow-up caption since sendLocation has no HTML caption
             await tg.sendMessage(
               config.telegram.groupId,
-              `${groupCaption(senderName)}📍 Vị trí`,
+              `${groupCaption(bridgeSenderName)}📍 Vị trí`,
               { ...tgBase, parse_mode: 'HTML' },
             );
           saveTgMapping(sent);
@@ -1148,7 +1272,7 @@ ${escapeHtml(photoCaption)}`
           // Fallback: Google Maps link
           const mapsUrl = media.href || '#';
           const body    = `📍 <a href="${mapsUrl}">Vị trí</a>`;
-          const text    = `${groupCaption(senderName)}\n${body}`;
+          const text    = `${groupCaption(bridgeSenderName)}\n${body}`;
           const sent    = await tg.sendMessage(config.telegram.groupId, text, { ...tgBase, parse_mode: 'HTML' });
           saveTgMapping(sent);
         }
@@ -1196,7 +1320,7 @@ ${escapeHtml(photoCaption)}`
           if (options.length < 2) {
             // Can't create TG poll with < 2 options, send as text
             const text = type === ThreadType.Group
-              ? `${groupCaption(senderName)}📊 <b>${escapeHtml(question)}</b>\n<i>Cuộc bình chọn mới (${options.length} lựa chọn)</i>`
+              ? `${groupCaption(bridgeSenderName)}📊 <b>${escapeHtml(question)}</b>\n<i>Cuộc bình chọn mới (${options.length} lựa chọn)</i>`
               : `📊 <b>${escapeHtml(question)}</b>`;
             const sent = await tg.sendMessage(config.telegram.groupId, text, { ...tgBase, parse_mode: 'HTML' });
             saveTgMapping(sent);
@@ -1204,7 +1328,7 @@ ${escapeHtml(photoCaption)}`
           }
 
           const header = type === ThreadType.Group
-            ? `${senderName} tạo bình chọn`
+            ? `${bridgeSenderName} tạo bình chọn`
             : 'Bình chọn mới';
 
           const tgPollMsg = await tg.sendPoll(
@@ -1244,7 +1368,7 @@ ${escapeHtml(photoCaption)}`
           let updatedDetail = pollDetail;
           try { updatedDetail = await api.getPollDetail(pollId); } catch { /* use existing */ }
           const header = type === ThreadType.Group
-            ? `${senderName} vừa bình chọn`
+            ? `${bridgeSenderName} vừa bình chọn`
             : 'Cập nhật bình chọn';
           const detailOptions = updatedDetail?.options ?? [];
           const scoreText = buildScoreText(
@@ -1311,7 +1435,8 @@ ${escapeHtml(photoCaption)}`
               const resp = await api.getUserInfo(uid) as {
                 changed_profiles?: Record<string, { displayName?: string }>;
               };
-              contactName = resp?.changed_profiles?.[uid]?.displayName ?? uid;
+              const uidKey = uid.includes('_') ? uid : `${uid}_0`;
+              contactName = resp?.changed_profiles?.[uidKey]?.displayName ?? uid;
               if (contactName !== uid) userCache.save(uid, contactName);
             } catch { /* non-fatal */ }
           }
@@ -1321,7 +1446,7 @@ ${escapeHtml(photoCaption)}`
               : media.qrCodeUrl;
 
           const body = `👤 <b>Danh thiếp</b>\nTên: <b>${escapeHtml(contactName)}</b>\nZalo ID: <code>${uid}</code>`;
-          const fullText = type === ThreadType.Group ? `${groupCaption(senderName)}\n${body}` : body;
+          const fullText = type === ThreadType.Group ? `${groupCaption(bridgeSenderName)}\n${body}` : body;
 
           if (qrUrl) {
             // Send QR code image + caption
@@ -1358,7 +1483,7 @@ ${escapeHtml(photoCaption)}`
         } catch { /* ignore */ }
 
         const lines: string[] = [];
-        if (type === ThreadType.Group) lines.push(groupCaption(senderName));
+        if (type === ThreadType.Group) lines.push(groupCaption(bridgeSenderName));
         lines.push(`🎂 <b>${escapeHtml(ecardTitle)}</b>`);
         if (ecardDesc && ecardDesc !== ecardTitle) lines.push(escapeHtml(ecardDesc));
         if (ecardNotify) lines.push(`<i>${escapeHtml(ecardNotify)}</i>`);
@@ -1386,9 +1511,89 @@ ${escapeHtml(photoCaption)}`
         return;
       }
 
+      // ── 14. Admin xoá tin nhắn (chat.delete) ──────────────────────────────
+      if (msgType === 'chat.delete') {
+        // content là mảng JSON: [{type,actionType,uidFrom,uidTo,clientDelMsgId,globalDelMsgId,destId}]
+        let deletedItems: Array<{
+          uidFrom?: string;
+          clientDelMsgId?: string | number;
+          globalDelMsgId?: string | number;
+          destId?: string | number;
+        }> = [];
+        try {
+          const raw = msg.data.content;
+          if (typeof raw === 'string') {
+            deletedItems = JSON.parse(raw) as typeof deletedItems;
+          } else if (Array.isArray(raw)) {
+            deletedItems = raw as typeof deletedItems;
+          }
+        } catch { /* ignore parse error */ }
+
+        if (deletedItems.length === 0) return;
+
+        // Resolve tên admin đã xoá (uidFrom của event, không phải của tin bị xoá)
+        const delActorUid = msg.data.uidFrom;
+        const delActorName = await resolveUserDisplayName(api, delActorUid, 'Admin');
+
+        for (const item of deletedItems) {
+          // Zalo gửi các ID của tin bị xoá trong 3 trường:
+          //   globalDelMsgId = server msgId (= globalMsgId / realMsgId)
+          //   clientDelMsgId = client cliMsgId
+          //   destId         = thường là msgId gốc (thêm vào để tăng khả năng tìm thấy)
+          const globalId =
+            item.globalDelMsgId !== undefined && String(item.globalDelMsgId) !== '0'
+              ? String(item.globalDelMsgId)
+              : undefined;
+          const clientId =
+            item.clientDelMsgId !== undefined && String(item.clientDelMsgId) !== '0'
+              ? String(item.clientDelMsgId)
+              : undefined;
+          const destId =
+            item.destId !== undefined && String(item.destId) !== '0'
+              ? String(item.destId)
+              : undefined;
+
+          // Lookup lần lượt: msgStore (Zalo→TG messages) rồi sentMsgStore (TG→Zalo messages)
+          const tgMsgId =
+            (globalId ? (msgStore.getTgMsgId(globalId) ?? sentMsgStore.getByZaloMsgId(globalId)) : undefined) ??
+            (clientId ? (msgStore.getTgMsgId(clientId) ?? sentMsgStore.getByZaloMsgId(clientId)) : undefined) ??
+            (destId   ? (msgStore.getTgMsgId(destId)   ?? sentMsgStore.getByZaloMsgId(destId))   : undefined);
+
+          if (tgMsgId === undefined) {
+            // Tin nhắn bị xoá chưa từng được bridge (gửi trước khi bridge start,
+            // hoặc từ thiết bị khác) — gửi thông báo chung vào topic, không reply.
+            console.log(
+              `[ZaloHandler] chat.delete: no TG mapping — globalDelMsgId=${globalId} clientDelMsgId=${clientId} destId=${destId}`,
+              JSON.stringify(item),
+            );
+            await tg.sendMessage(
+              config.telegram.groupId,
+              `<i>🗑 Admin <b>${escapeHtml(delActorName)}</b> đã xoá một tin nhắn (chưa được bridge) trên Zalo</i>`,
+              {
+                message_thread_id: topicId,
+                parse_mode: 'HTML',
+              },
+            );
+            continue;
+          }
+
+          await tg.sendMessage(
+            config.telegram.groupId,
+            `<i>🗑 Tin nhắn này đã bị <b>${escapeHtml(delActorName)}</b> (admin) xoá trên Zalo</i>`,
+            {
+              message_thread_id: topicId,
+              parse_mode: 'HTML',
+              reply_parameters: { message_id: tgMsgId, allow_sending_without_reply: true },
+            },
+          );
+          console.log(`[ZaloHandler] chat.delete: notified TG msg ${tgMsgId} deleted by ${delActorName} (${delActorUid})`);
+        }
+        return;
+      }
+
       console.log(`[ZaloHandler] Unhandled msgType="${msgType}" content:`, JSON.stringify(msg.data.content));
       const fallback = type === ThreadType.Group
-        ? `${groupCaption(senderName)}\n<i>[${msgType}]</i>`
+        ? `${groupCaption(bridgeSenderName)}\n<i>[${msgType}]</i>`
         : `<i>[${msgType}]</i>`;
       const sentFallback = await tg.sendMessage(config.telegram.groupId, fallback, {
         ...tgBase,
@@ -1410,6 +1615,17 @@ ${escapeHtml(photoCaption)}`
     }
   });
 
+  // Catch-up stream from zca-js after reconnect.
+  // Replays recent messages through the same main handler to refill bridges.
+  api.listener.on('old_messages', (messages: ZaloMessage[]) => {
+    if (!Array.isArray(messages) || messages.length === 0) return;
+    const sorted = [...messages].sort((a, b) => Number(a?.data?.ts ?? 0) - Number(b?.data?.ts ?? 0));
+    console.log(`[Zalo→TG] Catch-up old_messages: replay ${sorted.length} item(s)`);
+    for (const oldMsg of sorted) {
+      api.listener.emit('message', oldMsg);
+    }
+  });
+
   // ── Undo (thu hồi tin nhắn) ────────────────────────────────────────────────
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   api.listener.on('undo', async (undo: any) => {
@@ -1428,6 +1644,12 @@ ${escapeHtml(photoCaption)}`
       const zaloMsgId = rawMsgId;
       if (!zaloMsgId) {
         console.log(`[ZaloHandler] Undo: could not resolve msgId, raw undo data:`, JSON.stringify(data));
+        return;
+      }
+
+      // Skip notification if we just initiated this recall from Telegram (prevents duplicate "🗑" message)
+      if (recentlyRecalledMsgIds.has(zaloMsgId)) {
+        console.log(`[ZaloHandler] Undo: skip notification for recently-recalled msgId=${zaloMsgId}`);
         return;
       }
 
@@ -1506,21 +1728,44 @@ ${escapeHtml(photoCaption)}`
       // If empty reaction icon → user removed reaction; skip notification
       if (!rIcon) return;
 
-      const gMsgIds: Array<{ gMsgID?: string | number }> = data?.content?.rMsg ?? [];
-      const zaloMsgId = String(gMsgIds[0]?.gMsgID ?? '');
-      if (!zaloMsgId) return;
+      const rMsgs: Array<{ gMsgID?: string | number; cMsgID?: string | number }> = data?.content?.rMsg ?? [];
+      const targetMsgIds = Array.from(new Set([
+        String(rMsgs[0]?.gMsgID ?? ''),
+        String(rMsgs[0]?.cMsgID ?? ''),
+        String(data?.msgId ?? ''),
+        String(data?.cliMsgId ?? ''),
+      ].map(id => id.trim()).filter(id => id && id !== '0')));
+      if (targetMsgIds.length === 0) return;
 
       const zaloId = String(reaction?.threadId ?? data?.idTo ?? "");
       if (!zaloId) return;
 
-      if (reaction?.isSelf && reactionEchoStore.consume(zaloId, zaloMsgId, rIcon)) {
-        console.log("[ZaloHandler] Reaction: skip bridge echo for " + zaloId + "/" + zaloMsgId + "/" + rIcon);
+      const actorUid = typeof data?.uidFrom === 'string' ? data.uidFrom.trim() : '';
+      const rawName = typeof data?.dName === 'string' ? data.dName.trim() : '';
+
+      if (reactionEventDedupeStore.isDuplicateZaloInbound({
+        zaloId,
+        targetMsgIds,
+        icon: rIcon,
+        actorUid: actorUid || undefined,
+        actorName: rawName || undefined,
+      })) {
+        console.log(`[ZaloHandler] Reaction: skip duplicate event ${zaloId}/${targetMsgIds.join('|')}/${rIcon}`);
         return;
       }
 
-      const tgMsgId = msgStore.getTgMsgId(zaloMsgId) ?? sentMsgStore.getByZaloMsgId(zaloMsgId);
+      if (reaction?.isSelf && targetMsgIds.some(msgId => reactionEchoStore.consume(zaloId, msgId, rIcon))) {
+        console.log(`[ZaloHandler] Reaction: skip bridge echo for ${zaloId}/${targetMsgIds.join('|')}/${rIcon}`);
+        return;
+      }
+
+      let tgMsgId: number | undefined;
+      for (const msgId of targetMsgIds) {
+        tgMsgId = msgStore.getTgMsgId(msgId) ?? sentMsgStore.getByZaloMsgId(msgId);
+        if (tgMsgId !== undefined) break;
+      }
       if (tgMsgId === undefined) {
-        console.log(`[ZaloHandler] Reaction: no TG mapping for zaloMsgId=${zaloMsgId}`);
+        console.log(`[ZaloHandler] Reaction: no TG mapping for target=${targetMsgIds.join('|')}`);
         return;
       }
 
@@ -1528,9 +1773,7 @@ ${escapeHtml(photoCaption)}`
       const topicId = store.getTopicByZalo(zaloId, type);
       if (topicId === undefined) return;
 
-      const rawName = typeof data?.dName === 'string' ? data.dName.trim() : '';
-      const actorUid = typeof data?.uidFrom === 'string' ? data.uidFrom : undefined;
-      const actorName = rawName || await resolveUserDisplayName(api, actorUid, 'ai đó');
+      const actorName = rawName || await resolveUserDisplayName(api, actorUid || undefined, 'ai đó');
 
       // Aggregate reactions: update the summary entry then debounce send/edit
       const entry = reactionSummaryStore.upsert(tgMsgId, emoji, actorName);
@@ -1576,6 +1819,17 @@ ${escapeHtml(photoCaption)}`
       }, 600);
     } catch (err) {
       console.error('[ZaloHandler] Reaction error:', err);
+    }
+  });
+
+  // Catch-up stream from zca-js after reconnect.
+  // Replays reaction history through the same reaction pipeline + dedupe.
+  api.listener.on('old_reactions', (reactions: any[], isGroup: boolean) => {
+    if (!Array.isArray(reactions) || reactions.length === 0) return;
+    console.log(`[Zalo→TG] Catch-up old_reactions: replay ${reactions.length} item(s), isGroup=${isGroup}`);
+    for (const reaction of reactions) {
+      if (reaction && reaction.isGroup === undefined) reaction.isGroup = isGroup;
+      api.listener.emit('reaction', reaction);
     }
   });
 

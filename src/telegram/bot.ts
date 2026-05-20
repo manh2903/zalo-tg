@@ -8,20 +8,24 @@ const agent = new https.Agent({ family: 4 });
 const localAgent = new http.Agent({ family: 4 });
 
 const BOT_COMMANDS = [
-  { command: 'login',          description: 'Dang nhap Zalo bang QR (Web API)' },
-  { command: 'loginweb',       description: 'Dang nhap Zalo bang QR (Web API)' },
-  { command: 'loginapp',       description: 'Dang nhap Zalo bang QR (PC App API)' },
-  { command: 'search',         description: 'Tim ten, nhom hoac so dien thoai' },
-  { command: 'recall',         description: 'Thu hoi tin nhan da gui sang Zalo' },
-  { command: 'auto',           description: 'Quan ly auto reply Zalo' },
-  { command: 'ai',             description: 'Xem trang thai AI reply' },
-  { command: 'topic',          description: 'Quan ly topic: list | info | delete' },
-  { command: 'addgroup',       description: 'Tao nhom Zalo moi tu topic hien tai' },
-  { command: 'addfriend',      description: 'Gui loi moi ket ban Zalo' },
-  { command: 'friendrequests', description: 'Xem va duyet loi moi ket ban dang cho' },
-  { command: 'joingroup',      description: 'Tham gia nhom Zalo qua link moi' },
-  { command: 'leavegroup',     description: 'Roi nhom Zalo cua topic hien tai' },
-  { command: 'status',         description: 'Xem trang thai ket noi va thong ke bridge' },
+  { command: 'login',          description: 'Đăng nhập Zalo bằng QR (Web API)' },
+  { command: 'loginweb',       description: 'Đăng nhập Zalo bằng QR (Web API, giống /login)' },
+  { command: 'loginapp',       description: 'Đăng nhập Zalo bằng QR (PC App API)' },
+  { command: 'search',         description: 'Tìm tên, nhóm hoặc số điện thoại' },
+  { command: 'group_info',     description: 'Xem thông tin & thành viên nhóm Zalo hiện tại' },
+  { command: 'group_infoall',  description: 'Xem toàn bộ thành viên nhóm Zalo hiện tại' },
+  { command: 'recall',         description: 'Thu hồi tin nhắn đã gửi sang Zalo' },
+  { command: 'auto',           description: 'Quản lý auto reply Zalo' },
+  { command: 'ai',             description: 'Xem trạng thái AI reply' },
+  { command: 'topic',          description: 'Quản lý topic: list | info | delete' },
+  { command: 'addgroup',       description: 'Tạo nhóm Zalo mới từ topic hiện tại' },
+  { command: 'addfriend',      description: 'Gửi lời mời kết bạn Zalo' },
+  { command: 'friendrequests', description: 'Xem & duyệt lời mời kết bạn đang chờ' },
+  { command: 'joingroup',      description: 'Tham gia nhóm Zalo qua link mời' },
+  { command: 'leavegroup',     description: 'Rời nhóm Zalo của topic hiện tại' },
+  { command: 'status',         description: 'Xem trạng thái kết nối & thống kê bridge' },
+  { command: 'admin',          description: 'Admin panel: trạng thái, cache, tra mapping' },
+  { command: 'update',         description: 'Kiểm tra bản cập nhật mới cho bridge' },
 ];
 
 /** Singleton Telegraf bot instance shared across the app. */

@@ -32,8 +32,8 @@ function envNumber(key: string, defaultValue: number): number {
 
 export const config = {
   telegram: {
-    token:       requireEnv('TG_TOKEN'),
-    groupId:     Number(requireEnv('TG_GROUP_ID')),
+    token: requireEnv('TG_TOKEN'),
+    groupId: Number(requireEnv('TG_GROUP_ID')),
     /** URL của local Bot API server, ví dụ: http://localhost:8081.
      *  Chỉ dùng khi LOCAL_BOT_API=1 và TG_LOCAL_SERVER được set.
      *  Nếu không → dùng official api.telegram.org. */
@@ -59,6 +59,7 @@ export const config = {
     // over the OpenAI-compatible API (AI_API_KEY / AI_BASE_URL).
     anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? '',
     anthropicBaseUrl: (process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com').replace(/\/$/, ''),
+    anthropicModel: process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-20250514',
   },
   webhook: {
     enabled: envFlag('WEBHOOK_ENABLED', envFlag('GRAFANA_WEBHOOK_ENABLED')),

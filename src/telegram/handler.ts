@@ -1749,10 +1749,10 @@ export function setupTelegramHandler(
       `<b>Trạng thái:</b> ${isEnabled ? '✅ bật' : '⏸ tắt'}\n` +
       `<b>Zalo DM:</b> ${aiSettings.isDmEnabled() ? '✅ bật' : '⏸ tắt'}\n` +
       `<b>Provider đang dùng:</b> ${provider === 'claude' ? '🔵 Claude' : '🟠 DeepSeek'}\n` +
-      `<b>Model:</b> <code>${escapeHtml(config.ai.model)}</code>\n\n` +
+      `<b>Model:</b> <code>${escapeHtml(provider === 'claude' ? config.ai.anthropicModel : config.ai.model)}</code>\n\n` +
       `<b>Providers khả dụng:</b>\n` +
-      `  ${claudeLine}\n` +
-      `  ${deepseekLine}\n\n` +
+      `  ${claudeLine} — <code>${escapeHtml(config.ai.anthropicModel)}</code>\n` +
+      `  ${deepseekLine} — <code>${escapeHtml(config.ai.model)}</code>\n\n` +
       `<b>Lệnh:</b>\n` +
       `<code>/ai on</code> — bật AI reply\n` +
       `<code>/ai off</code> — tắt AI reply\n` +

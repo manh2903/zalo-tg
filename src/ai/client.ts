@@ -17,6 +17,10 @@ interface AnthropicResponse {
     type: string;
     text?: string;
   }>;
+  error?: {
+    type: string;
+    message: string;
+  };
 }
 
 export interface AiReplyInput {
@@ -34,7 +38,7 @@ export function isAiConfigured(): boolean {
   return config.ai.apiKey.trim().length > 0;
 }
 
-/** Use Anthropic Messages API (claude-* models) */
+/** Use Anthropic Messages API (claude-* models) — mirrors the reference implementation */
 async function generateAnthropicReply(input: AiReplyInput): Promise<string | null> {
   const userPrompt = [
     `Nguoi gui: ${input.senderName}`,
@@ -45,27 +49,29 @@ async function generateAnthropicReply(input: AiReplyInput): Promise<string | nul
 
   const baseUrl = config.ai.anthropicBaseUrl.replace(/\/$/, '');
 
-  const resp = await axios.post<AnthropicResponse>(
-    `${baseUrl}/v1/messages`,
-    {
-      model: config.ai.model,
+  const response = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': config.ai.anthropicApiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: config.ai.anthropicModel,
       max_tokens: config.ai.maxTokens,
       system: config.ai.systemPrompt,
-      messages: [
-        { role: 'user', content: userPrompt },
-      ],
-    },
-    {
-      timeout: config.ai.timeoutMs,
-      headers: {
-        'x-api-key': config.ai.anthropicApiKey,
-        'anthropic-version': '2023-06-01',
-        'Content-Type': 'application/json',
-      },
-    },
-  );
+      messages: [{ role: 'user', content: userPrompt }],
+    }),
+    signal: AbortSignal.timeout(config.ai.timeoutMs),
+  });
 
-  const content = resp.data.content?.find(c => c.type === 'text')?.text?.trim();
+  const data = await response.json() as AnthropicResponse;
+
+  if (!response.ok) {
+    throw new Error(`Anthropic API error ${response.status}: ${data.error?.message ?? JSON.stringify(data)}`);
+  }
+
+  const content = data.content?.find(c => c.type === 'text')?.text?.trim();
   return content || null;
 }
 

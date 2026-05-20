@@ -24,6 +24,12 @@ export async function downloadToTemp(url: string, fileName?: string, retries = 3
       .slice(0, 128);
     const destPath = path.join(TMP_DIR, `${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${baseName}`);
     copyFileSync(srcPath, destPath);
+    const { size } = await stat(destPath);
+    if (size === 0) {
+      await unlink(destPath).catch(() => undefined);
+      await unlink(srcPath).catch(() => undefined);
+      throw new Error(`Local Bot API file is empty: ${srcPath}`);
+    }
     // Delete the original from local server's data dir — it's been delivered, no longer needed
     await unlink(srcPath).catch(() => undefined);
     return destPath;

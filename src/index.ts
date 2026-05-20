@@ -6,6 +6,7 @@ import { setupTelegramHandler } from './telegram/handler.js';
 import { config } from './config.js';
 import { startUpdateChecker } from './updater.js';
 import { store } from './store.js';
+import { startAlertWebhook } from './webhook/alert.js';
 
 // ── Global safety net — prevent unhandled rejections from crashing ────────────
 process.on('unhandledRejection', (reason) => {
@@ -17,6 +18,7 @@ process.on('uncaughtException', (err) => {
 
 // ── Module-level ref to Telegram handler's API setter (used by reconnect) ──────
 let _setZaloApi: ((api: Awaited<ReturnType<typeof getZaloApi>>) => void) | null = null;
+let _currentZaloApi: Awaited<ReturnType<typeof getZaloApi>> | null = null;
 
 // ── Boot Zalo (also used when /login swaps in a fresh API) ───────────────────
 
@@ -43,6 +45,7 @@ async function startZalo(
   api: Awaited<ReturnType<typeof getZaloApi>>,
   isReconnect = false,
 ): Promise<void> {
+  _currentZaloApi = api;
   if (!isReconnect) void pruneLeftGroupTopics(api);
   await setupZaloHandler(api);
   api.listener.start();
@@ -95,6 +98,8 @@ async function main(): Promise<void> {
   });
   _setZaloApi = setZaloApi;
 
+  const alertWebhookServer = startAlertWebhook(() => _currentZaloApi);
+
   // ── Register bot commands for Telegram menu ───────────────────────────────
   tgBot.telegram.setMyCommands([
     { command: 'login',          description: 'Đăng nhập Zalo qua QR code' },
@@ -106,6 +111,8 @@ async function main(): Promise<void> {
     { command: 'friendrequests', description: 'Xem lời mời kết bạn & lời mời nhóm' },
     { command: 'topic',          description: 'Quản lý topic: list / info / delete' },
     { command: 'recall',         description: 'Thu hồi tin nhắn (reply vào tin đã gửi)' },
+    { command: 'auto',           description: 'Quản lý auto reply Zalo' },
+    { command: 'ai',             description: 'Xem trạng thái AI reply' },
     { command: 'status',         description: 'Xem trạng thái bridge: uptime, số topic, Zalo' },
   ]).catch(() => undefined);
 
@@ -145,6 +152,7 @@ async function main(): Promise<void> {
   const shutdown = (signal: string) => {
     console.log(`\n[Boot] Received ${signal}, shutting down...`);
     try { getZaloApi().then(api => api.listener.stop()).catch(() => undefined); } catch { /* ignore */ }
+    alertWebhookServer?.close();
     tgBot.stop(signal);
     process.exit(0);
   };

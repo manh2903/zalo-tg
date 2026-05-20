@@ -554,6 +554,9 @@ export interface SentMsgInfo {
 
 const _sentMap      = new Map<number, SentMsgInfo>(); // tgMsgId → info
 const _sentByZaloId = new Map<string, number>();       // String(zaloMsgId) → tgMsgId
+const SENT_ZALO_ONLY_MAX = 300;
+const _sentZaloOnly = new Set<string>();
+const _sentZaloOnlyOrder: string[] = [];
 
 /** zaloId values currently being sent by the bot (to handle echo race condition) */
 const _pendingSendConvos = new Map<string, number>(); // zaloId → timestamp
@@ -576,6 +579,22 @@ export const sentMsgStore = {
    */
   getByZaloMsgId(zaloMsgId: string): number | undefined {
     return _sentByZaloId.get(zaloMsgId);
+  },
+
+  /** Record an automated Zalo message that has no source Telegram message. */
+  saveZaloOnly(zaloMsgId: string | number): void {
+    const key = String(zaloMsgId);
+    if (!key || key === '0') return;
+    if (_sentZaloOnly.size >= SENT_ZALO_ONLY_MAX) {
+      const old = _sentZaloOnlyOrder.shift();
+      if (old) _sentZaloOnly.delete(old);
+    }
+    _sentZaloOnly.add(key);
+    _sentZaloOnlyOrder.push(key);
+  },
+
+  isZaloOnly(zaloMsgId: string): boolean {
+    return _sentZaloOnly.has(zaloMsgId);
   },
 
   /**

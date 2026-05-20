@@ -15,6 +15,8 @@ import { triggerQRLogin } from '../zalo/client.js';
 import { triggerAppLogin } from '../zalo/loginApp.js';
 import { invalidateAppSession } from '../zalo/appApi.js';
 import { escapeHtml } from '../utils/format.js';
+import { autoReplyStore, formatRuleKeywords } from '../autoReply.js';
+import { aiSettings } from '../ai/settings.js';
 
 // Bridge start time (module load = process start)
 const _bridgeStartTime = Date.now();
@@ -1031,6 +1033,147 @@ export function setupTelegramHandler(
       `⏱ Uptime: <code>${uptimeStr}</code>\n` +
       `📌 Topics: <b>${all.length}</b> (${groupCount} nhóm, ${dmCount} DM)` +
       localApiSection,
+      { ...replyOpts, parse_mode: 'HTML' },
+    );
+  });
+
+  tgBot.command('auto', async (ctx) => {
+    if (ctx.chat.id !== config.telegram.groupId) return;
+    const replyOpts = ctx.message.message_thread_id
+      ? { message_thread_id: ctx.message.message_thread_id }
+      : {};
+    const raw = (ctx.message.text ?? '').replace(/^\/auto(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+    const [cmd = 'status', ...rest] = raw.split(/\s+/);
+    const action = cmd.toLowerCase();
+
+    if (action === 'on') {
+      autoReplyStore.setEnabled(true);
+      await ctx.telegram.sendMessage(config.telegram.groupId, '✅ Auto reply đã bật.', replyOpts);
+      return;
+    }
+
+    if (action === 'off') {
+      autoReplyStore.setEnabled(false);
+      await ctx.telegram.sendMessage(config.telegram.groupId, '⏸ Auto reply đã tắt.', replyOpts);
+      return;
+    }
+
+    if (action === 'add') {
+      const body = rest.join(' ');
+      const sep = body.indexOf('=>');
+      if (sep === -1) {
+        await ctx.telegram.sendMessage(
+          config.telegram.groupId,
+          'Cú pháp: <code>/auto add keyword1, keyword2 =&gt; nội dung trả lời</code>',
+          { ...replyOpts, parse_mode: 'HTML' },
+        );
+        return;
+      }
+      const keyword = body.slice(0, sep).trim();
+      const reply = body.slice(sep + 2).trim();
+      if (!keyword || !reply) {
+        await ctx.telegram.sendMessage(
+          config.telegram.groupId,
+          'Keyword và nội dung trả lời không được để trống.',
+          replyOpts,
+        );
+        return;
+      }
+      const rule = autoReplyStore.add(keyword, reply);
+      await ctx.telegram.sendMessage(
+        config.telegram.groupId,
+        `✅ Đã thêm rule #${rule.id}\nKhi gặp: <b>${escapeHtml(formatRuleKeywords(rule))}</b>\nTrả lời: ${escapeHtml(rule.reply)}`,
+        { ...replyOpts, parse_mode: 'HTML' },
+      );
+      return;
+    }
+
+    if (action === 'del' || action === 'delete' || action === 'remove') {
+      const id = Number(rest[0]);
+      if (!Number.isInteger(id)) {
+        await ctx.telegram.sendMessage(config.telegram.groupId, 'Cú pháp: /auto del <id>', replyOpts);
+        return;
+      }
+      const removed = autoReplyStore.remove(id);
+      await ctx.telegram.sendMessage(
+        config.telegram.groupId,
+        removed ? `🗑 Đã xoá rule #${id}.` : `❌ Không tìm thấy rule #${id}.`,
+        replyOpts,
+      );
+      return;
+    }
+
+    if (action === 'clear') {
+      const count = autoReplyStore.clear();
+      await ctx.telegram.sendMessage(config.telegram.groupId, `🗑 Đã xoá ${count} rule.`, replyOpts);
+      return;
+    }
+
+    if (action === 'list' || action === 'status') {
+      const rules = autoReplyStore.all();
+      const enabled = autoReplyStore.isEnabled() ? 'bật' : 'tắt';
+      const lines = rules.length
+        ? rules.map(rule => `#${rule.id}: <b>${escapeHtml(formatRuleKeywords(rule))}</b> =&gt; ${escapeHtml(rule.reply)}`)
+        : ['Chưa có rule nào.'];
+      await ctx.telegram.sendMessage(
+        config.telegram.groupId,
+        `<b>Auto reply:</b> ${enabled}\n\n${lines.join('\n')}\n\n` +
+        'Lệnh: <code>/auto on</code>, <code>/auto off</code>, <code>/auto add keyword1, keyword2 =&gt; reply</code>, <code>/auto del id</code>',
+        { ...replyOpts, parse_mode: 'HTML' },
+      );
+      return;
+    }
+
+    await ctx.telegram.sendMessage(
+      config.telegram.groupId,
+      'Dùng: <code>/auto status</code> | <code>/auto on</code> | <code>/auto off</code> | <code>/auto add keyword1, keyword2 =&gt; reply</code> | <code>/auto del id</code>',
+      { ...replyOpts, parse_mode: 'HTML' },
+    );
+  });
+
+  tgBot.command('ai', async (ctx) => {
+    if (ctx.chat.id !== config.telegram.groupId) return;
+    const raw = (ctx.message.text ?? '').replace(/^\/ai(?:@[A-Za-z0-9_]+)?\s*/i, '').trim().toLowerCase();
+    if (raw === 'dm on' || raw === 'dm_on') {
+      aiSettings.setDmEnabled(true);
+      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply cho Zalo DM da bat.');
+      return;
+    }
+    if (raw === 'dm off' || raw === 'dm_off') {
+      aiSettings.setDmEnabled(false);
+      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply cho Zalo DM da tat.');
+      return;
+    }
+    if (raw === 'on') {
+      aiSettings.setEnabled(true);
+      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply đã bật.');
+      return;
+    }
+    if (raw === 'off') {
+      aiSettings.setEnabled(false);
+      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply đã tắt.');
+      return;
+    }
+    const replyOpts = ctx.message.message_thread_id
+      ? { message_thread_id: ctx.message.message_thread_id }
+      : {};
+    const enabled = config.ai.enabled ? 'bật' : 'tắt';
+    const keyState = config.ai.apiKey ? 'đã cấu hình' : 'chưa có AI_API_KEY';
+    await ctx.telegram.sendMessage(
+      config.telegram.groupId,
+      `<b>AI reply:</b> ${aiSettings.isEnabled() ? 'bật' : 'tắt'}\n` +
+      `<b>Zalo DM AI:</b> ${aiSettings.isDmEnabled() ? 'bật' : 'tắt'}\n` +
+      `Model: <code>${escapeHtml(config.ai.model)}</code>\n` +
+      `Endpoint: <code>${escapeHtml(config.ai.baseUrl)}</code>\n` +
+      `API key: <b>${keyState}</b>\n\n` +
+      '<b>Lệnh:</b>\n' +
+      '<code>/ai on</code> - bật AI reply\n' +
+      '<code>/ai off</code> - tắt AI reply\n' +
+      '<code>/ai dm on</code> - bật AI cho Zalo DM\n' +
+      '<code>/ai dm off</code> - tắt AI cho Zalo DM\n' +
+      '<code>/ai</code> - xem trạng thái\n\n' +
+      'Group: AI chạy khi tin Zalo tag trực tiếp bot và không match /auto keyword.\n' +
+      'DM: khi bật <code>/ai dm on</code>, AI trả lời nếu không match /auto keyword.',
       { ...replyOpts, parse_mode: 'HTML' },
     );
   });

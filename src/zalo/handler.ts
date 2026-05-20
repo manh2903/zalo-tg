@@ -1,5 +1,6 @@
 import { ThreadType, FriendEventType } from 'zca-js';
 import { createReadStream } from 'fs';
+import { stat } from 'fs/promises';
 import path from 'path';
 import QRCode from 'qrcode';
 
@@ -14,6 +15,9 @@ import { applyMentionsHtml, applyZaloMarkupHtml, formatGroupMsgHtml, formatGroup
 import type { ZaloStyle } from '../utils/format.js';
 import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, reactionSummaryStore, aliasCache, type ZaloQuoteData } from '../store.js';
 import { tgQueue } from '../utils/tgQueue.js';
+import { autoReplyStore } from '../autoReply.js';
+import { generateAiReply, isAiConfigured } from '../ai/client.js';
+import { aiSettings } from '../ai/settings.js';
 
 // Proxy that routes every tg.* call through the rate-limit queue
 // so 429 errors are auto-retried instead of crashing the process.
@@ -409,6 +413,8 @@ function buildScoreText(header: string, options: Pick<PollOptions, 'content' | '
 
 /** Track which groups already had their member cache populated this session. */
 const _memberCacheLoaded = new Set<string>();
+const _selfZaloIds = new Set<string>();
+const _selfZaloNames = new Set<string>();
 
 /**
  * In-flight dedup set — holds msgIds that are currently being processed.
@@ -416,6 +422,77 @@ const _memberCacheLoaded = new Set<string>();
  * before any of them is saved to msgStore, causing all to pass the msgStore check.
  */
 const _inFlightMsgIds = new Set<string>();
+
+function normalizeMentionName(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/\p{Mn}/gu, '')
+    .replace(/^@+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function rememberSelfIdentity(raw: unknown): void {
+  if (!raw || typeof raw !== 'object') return;
+  const obj = raw as Record<string, unknown>;
+  const profile = (obj.profile && typeof obj.profile === 'object')
+    ? obj.profile as Record<string, unknown>
+    : obj;
+
+  for (const key of ['uid', 'userId', 'userID', 'id', 'zaloId', 'zaloID']) {
+    const val = profile[key] ?? obj[key];
+    if (typeof val === 'string' || typeof val === 'number') {
+      const id = String(val).trim();
+      if (id) {
+        _selfZaloIds.add(id);
+        if (id.endsWith('_0')) _selfZaloIds.add(id.slice(0, -2));
+        else _selfZaloIds.add(`${id}_0`);
+      }
+    }
+  }
+
+  for (const key of ['displayName', 'zaloName', 'name']) {
+    const val = profile[key] ?? obj[key];
+    if (typeof val === 'string' && val.trim()) {
+      _selfZaloNames.add(normalizeMentionName(val));
+    }
+  }
+}
+
+function isDirectBotMention(
+  text: string,
+  mentions: ReadonlyArray<{ uid: string; pos: number; len: number }> | undefined,
+): boolean {
+  if (!mentions?.length) return false;
+  for (const mention of mentions) {
+    if (mention.uid !== '-1' && _selfZaloIds.has(String(mention.uid))) return true;
+    const label = text.slice(mention.pos, mention.pos + mention.len);
+    if (_selfZaloNames.has(normalizeMentionName(label))) return true;
+  }
+  return false;
+}
+
+function stripDirectBotMentions(
+  text: string,
+  mentions: ReadonlyArray<{ uid: string; pos: number; len: number }> | undefined,
+): string {
+  if (!mentions?.length) return text.trim();
+  let result = text;
+  const selfMentions = mentions
+    .filter(mention => {
+      if (mention.uid !== '-1' && _selfZaloIds.has(String(mention.uid))) return true;
+      const label = text.slice(mention.pos, mention.pos + mention.len);
+      return _selfZaloNames.has(normalizeMentionName(label));
+    })
+    .sort((a, b) => b.pos - a.pos);
+
+  for (const mention of selfMentions) {
+    result = result.slice(0, mention.pos) + result.slice(mention.pos + mention.len);
+  }
+
+  return result.replace(/\s+/g, ' ').trim();
+}
 
 export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
   // Pre-populate userCache for all existing group topics on startup.
@@ -443,6 +520,16 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
     console.warn('[Zalo] Failed to load alias list:', err);
   }
 
+  try {
+    const accountInfo = await api.fetchAccountInfo();
+    rememberSelfIdentity(accountInfo);
+    if (_selfZaloIds.size > 0 || _selfZaloNames.size > 0) {
+      console.log(`[Zalo] Bot identity cached: ids=${[..._selfZaloIds].join(',') || '-'} names=${[..._selfZaloNames].join(',') || '-'}`);
+    }
+  } catch (err) {
+    console.warn('[Zalo] Failed to cache bot identity for @mention AI trigger:', err);
+  }
+
   api.listener.on('message', async (msg: ZaloMessage) => {
     try {
       // Skip messages sent by the bot (TG→Zalo echo) but NOT messages
@@ -453,6 +540,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           .filter((id): id is string => typeof id === 'string' && id.length > 0);
         const isEcho =
           selfMsgIds.some(id => sentMsgStore.getByZaloMsgId(id) !== undefined)
+          || selfMsgIds.some(id => sentMsgStore.isZaloOnly(id))
           || sentMsgStore.isSendingTo(msg.threadId);
         if (isEcho) {
           console.log(`[Zalo→TG] Skip bot echo (${selfMsgIds.join(', ')})`);
@@ -635,6 +723,53 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           { ...tgBase, parse_mode: 'HTML' },
         );
         saveTgMapping(sent);
+
+        const sendAutomatedText = async (reply: string, source: string) => {
+          sentMsgStore.markSending(zaloId);
+          try {
+            const result = await api.sendMessage(
+              { msg: reply },
+              zaloId,
+              type === ThreadType.Group ? ThreadType.Group : ThreadType.User,
+            );
+            const sentMsgId = result?.message?.msgId ?? result?.msgId;
+            if (sentMsgId !== undefined) sentMsgStore.saveZaloOnly(sentMsgId);
+            console.log(`[AutoReply] ${source} replied in ${zaloId}`);
+          } catch (err) {
+            console.error('[AutoReply] send failed:', err);
+          } finally {
+            sentMsgStore.unmarkSending(zaloId);
+          }
+        };
+
+        if (!msg.isSelf) {
+          const autoReply = autoReplyStore.match(body);
+          if (autoReply) {
+            await sendAutomatedText(autoReply.reply, `rule #${autoReply.rule.id}`);
+          } else if (
+            (type === ThreadType.Group && isDirectBotMention(body, mentions))
+            || (type === ThreadType.User && aiSettings.isDmEnabled())
+          ) {
+            if (!isAiConfigured()) {
+              console.log('[AIReply] AI trigger matched but AI is disabled or missing AI_API_KEY.');
+            } else {
+              try {
+                const promptText = type === ThreadType.Group
+                  ? (stripDirectBotMentions(body, mentions) || body)
+                  : body;
+                const aiReply = await generateAiReply({
+                  message: promptText,
+                  senderName,
+                  conversationName: displayName,
+                  isGroup: type === ThreadType.Group,
+                });
+                if (aiReply) await sendAutomatedText(aiReply, type === ThreadType.Group ? 'ai mention' : 'ai dm');
+              } catch (err) {
+                console.error('[AIReply] generate failed:', err);
+              }
+            }
+          }
+        }
         return;
       }
 
@@ -781,8 +916,13 @@ ${escapeHtml(photoCaption)}`
           return;
         }
         const localPath = await (earlyDlPromise ?? downloadToTemp(url, fileName));
-        const stream = createReadStream(localPath);
         try {
+          const { size } = await stat(localPath);
+          if (size === 0) {
+            console.warn(`[ZaloHandler] File: skip empty download "${fileName}" from ${url}`);
+            return;
+          }
+          const stream = createReadStream(localPath);
           const sent = await tg.sendDocument(
             config.telegram.groupId,
             { source: stream, filename: fileName },

@@ -1665,49 +1665,107 @@ export function setupTelegramHandler(
   tgBot.command('ai', async (ctx) => {
     if (ctx.chat.id !== config.telegram.groupId) return;
     const raw = (ctx.message.text ?? '').replace(/^\/ai(?:@[A-Za-z0-9_]+)?\s*/i, '').trim().toLowerCase();
+    const replyOpts = ctx.message.message_thread_id
+      ? { message_thread_id: ctx.message.message_thread_id }
+      : {};
+
     if (raw === 'dm on' || raw === 'dm_on') {
       aiSettings.setDmEnabled(true);
-      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply cho Zalo DM da bat.');
+      await ctx.telegram.sendMessage(config.telegram.groupId, '✅ AI reply cho Zalo DM đã bật.', replyOpts);
       return;
     }
     if (raw === 'dm off' || raw === 'dm_off') {
       aiSettings.setDmEnabled(false);
-      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply cho Zalo DM da tat.');
+      await ctx.telegram.sendMessage(config.telegram.groupId, '⏸ AI reply cho Zalo DM đã tắt.', replyOpts);
       return;
     }
     if (raw === 'on') {
       aiSettings.setEnabled(true);
-      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply đã bật.');
+      await ctx.telegram.sendMessage(config.telegram.groupId, '✅ AI reply đã bật.', replyOpts);
       return;
     }
     if (raw === 'off') {
       aiSettings.setEnabled(false);
-      await ctx.telegram.sendMessage(config.telegram.groupId, 'AI reply đã tắt.');
+      await ctx.telegram.sendMessage(config.telegram.groupId, '⏸ AI reply đã tắt.', replyOpts);
       return;
     }
-    const replyOpts = ctx.message.message_thread_id
-      ? { message_thread_id: ctx.message.message_thread_id }
-      : {};
-    const enabled = config.ai.enabled ? 'bật' : 'tắt';
-    const keyState = config.ai.apiKey ? 'đã cấu hình' : 'chưa có AI_API_KEY';
+
+    // ── Provider switching ────────────────────────────────────────────────────
+    if (raw === 'claude') {
+      const hasKey = config.ai.anthropicApiKey.trim().length > 0;
+      if (!hasKey) {
+        await ctx.telegram.sendMessage(
+          config.telegram.groupId,
+          '❌ Chưa cấu hình <code>ANTHROPIC_API_KEY</code> trong .env. Không thể chuyển sang Claude.',
+          { ...replyOpts, parse_mode: 'HTML' },
+        );
+        return;
+      }
+      aiSettings.setProvider('claude');
+      await ctx.telegram.sendMessage(
+        config.telegram.groupId,
+        `✅ Đã chuyển AI provider sang <b>Claude</b> (${escapeHtml(config.ai.anthropicBaseUrl)})`,
+        { ...replyOpts, parse_mode: 'HTML' },
+      );
+      return;
+    }
+    if (raw === 'deepseek') {
+      const hasKey = config.ai.apiKey.trim().length > 0;
+      if (!hasKey) {
+        await ctx.telegram.sendMessage(
+          config.telegram.groupId,
+          '❌ Chưa cấu hình <code>AI_API_KEY</code> trong .env. Không thể chuyển sang DeepSeek.',
+          { ...replyOpts, parse_mode: 'HTML' },
+        );
+        return;
+      }
+      aiSettings.setProvider('deepseek');
+      await ctx.telegram.sendMessage(
+        config.telegram.groupId,
+        `✅ Đã chuyển AI provider sang <b>DeepSeek</b> (${escapeHtml(config.ai.baseUrl)})`,
+        { ...replyOpts, parse_mode: 'HTML' },
+      );
+      return;
+    }
+
+    // ── Status display ────────────────────────────────────────────────────────
+    const provider = aiSettings.getProvider();
+    const isEnabled = aiSettings.isEnabled();
+
+    const claudeConfigured = config.ai.anthropicApiKey.trim().length > 0;
+    const deepseekConfigured = config.ai.apiKey.trim().length > 0;
+
+    const claudeLine = claudeConfigured
+      ? `🟢 Claude — <code>${escapeHtml(config.ai.anthropicBaseUrl)}</code>`
+      : '🔴 Claude — <i>chưa có ANTHROPIC_API_KEY</i>';
+    const deepseekLine = deepseekConfigured
+      ? `🟢 DeepSeek — <code>${escapeHtml(config.ai.baseUrl)}</code>`
+      : '🔴 DeepSeek — <i>chưa có AI_API_KEY</i>';
+
     await ctx.telegram.sendMessage(
       config.telegram.groupId,
-      `<b>AI reply:</b> ${aiSettings.isEnabled() ? 'bật' : 'tắt'}\n` +
-      `<b>Zalo DM AI:</b> ${aiSettings.isDmEnabled() ? 'bật' : 'tắt'}\n` +
-      `Model: <code>${escapeHtml(config.ai.model)}</code>\n` +
-      `Endpoint: <code>${escapeHtml(config.ai.baseUrl)}</code>\n` +
-      `API key: <b>${keyState}</b>\n\n` +
-      '<b>Lệnh:</b>\n' +
-      '<code>/ai on</code> - bật AI reply\n' +
-      '<code>/ai off</code> - tắt AI reply\n' +
-      '<code>/ai dm on</code> - bật AI cho Zalo DM\n' +
-      '<code>/ai dm off</code> - tắt AI cho Zalo DM\n' +
-      '<code>/ai</code> - xem trạng thái\n\n' +
-      'Group: AI chạy khi tin Zalo tag trực tiếp bot và không match /auto keyword.\n' +
-      'DM: khi bật <code>/ai dm on</code>, AI trả lời nếu không match /auto keyword.',
+      `🤖 <b>AI Reply</b>\n` +
+      `━━━━━━━━━━━━━━━━\n` +
+      `<b>Trạng thái:</b> ${isEnabled ? '✅ bật' : '⏸ tắt'}\n` +
+      `<b>Zalo DM:</b> ${aiSettings.isDmEnabled() ? '✅ bật' : '⏸ tắt'}\n` +
+      `<b>Provider đang dùng:</b> ${provider === 'claude' ? '🔵 Claude' : '🟠 DeepSeek'}\n` +
+      `<b>Model:</b> <code>${escapeHtml(config.ai.model)}</code>\n\n` +
+      `<b>Providers khả dụng:</b>\n` +
+      `  ${claudeLine}\n` +
+      `  ${deepseekLine}\n\n` +
+      `<b>Lệnh:</b>\n` +
+      `<code>/ai on</code> — bật AI reply\n` +
+      `<code>/ai off</code> — tắt AI reply\n` +
+      `<code>/ai claude</code> — dùng Claude (Anthropic)\n` +
+      `<code>/ai deepseek</code> — dùng DeepSeek\n` +
+      `<code>/ai dm on</code> — bật AI cho Zalo DM\n` +
+      `<code>/ai dm off</code> — tắt AI cho Zalo DM\n\n` +
+      `<i>Group: AI chạy khi tin Zalo tag trực tiếp bot và không match /auto keyword.\n` +
+      `DM: khi bật /ai dm on, AI trả lời nếu không match /auto keyword.</i>`,
       { ...replyOpts, parse_mode: 'HTML' },
     );
   });
+
 
   tgBot.on('callback_query', async (ctx) => {
     const data = 'data' in ctx.callbackQuery ? ctx.callbackQuery.data : undefined;

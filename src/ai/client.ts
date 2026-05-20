@@ -28,8 +28,10 @@ export interface AiReplyInput {
 
 export function isAiConfigured(): boolean {
   if (!aiSettings.isEnabled()) return false;
-  // Either OpenAI-compatible key OR Anthropic key must be set
-  return config.ai.apiKey.trim().length > 0 || config.ai.anthropicApiKey.trim().length > 0;
+  const provider = aiSettings.getProvider();
+  if (provider === 'claude') return config.ai.anthropicApiKey.trim().length > 0;
+  // deepseek / openai-compatible
+  return config.ai.apiKey.trim().length > 0;
 }
 
 /** Use Anthropic Messages API (claude-* models) */
@@ -68,7 +70,7 @@ async function generateAnthropicReply(input: AiReplyInput): Promise<string | nul
 }
 
 /** Use OpenAI-compatible API (deepseek, openai, etc.) */
-async function generateOpenAiReply(input: AiReplyInput): Promise<string | null> {
+async function generateDeepseekReply(input: AiReplyInput): Promise<string | null> {
   const userPrompt = [
     `Nguoi gui: ${input.senderName}`,
     `Ngu canh: ${input.isGroup ? 'Nhom Zalo' : 'Tin nhan rieng'} - ${input.conversationName}`,
@@ -103,10 +105,9 @@ async function generateOpenAiReply(input: AiReplyInput): Promise<string | null> 
 export async function generateAiReply(input: AiReplyInput): Promise<string | null> {
   if (!isAiConfigured()) return null;
 
-  // Prefer Anthropic if ANTHROPIC_API_KEY is set
-  if (config.ai.anthropicApiKey.trim().length > 0) {
+  const provider = aiSettings.getProvider();
+  if (provider === 'claude') {
     return generateAnthropicReply(input);
   }
-
-  return generateOpenAiReply(input);
+  return generateDeepseekReply(input);
 }
